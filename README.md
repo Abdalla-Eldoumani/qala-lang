@@ -4,26 +4,22 @@
 [![crates.io: qala-cli](https://img.shields.io/crates/v/qala-cli?label=qala-cli)](https://crates.io/crates/qala-cli)
 [![crates.io: qala-compiler](https://img.shields.io/crates/v/qala-compiler?label=qala-compiler)](https://crates.io/crates/qala-compiler)
 
-A statically typed programming language where saying is doing.
+A small, statically typed programming language. A function says whether it is
+pure or does I/O, and the compiler checks that it's true.
 
-Qala (قال) is the Arabic word for "he said" or "to say." In Arabic, when you say
-something with qala, you are making a declaration, stating what is. Qala the
-language works the same way. When you write a function marked `is pure`, it is
-pure. The compiler guarantees it. When you write `defer close(f)`, the file
-closes. The compiler guarantees that too. There is no gap between what you write
-and what happens.
+Qala (قال) is Arabic for "he said", and the compiler holds you to what you say.
+If a function is marked `is pure`, it can't print or call anything that does. If
+you write `defer close(f)`, the file closes when the scope ends, on every path
+out of it.
 
-This is the core idea: a language where your code is a truthful declaration of
-behavior. Side effects are visible in function signatures. Resources are managed
-explicitly. Types are known before the program runs. Nothing is hidden, nothing
-is implicit, nothing surprises you.
+Haskell can promise the first and Rust can promise the second, but you have to
+learn monads or the borrow checker to get there. Qala has neither. You write
+`is pure` or `is io` after a function's return type, and `defer` next to whatever
+you opened.
 
-If Haskell showed that purity makes programs easier to reason about, and Rust
-showed that compile-time guarantees prevent real bugs, Qala asks: what if we
-took those insights and made them accessible? No monads, no borrow checker, no
-lifetime annotations. Just clear annotations (`is pure`, `is io`),
-straightforward resource management (`defer`), and a type system that catches
-mistakes without getting in your way.
+It has its own lexer, parser, type checker and virtual machine, all written in
+Rust, and it can also compile to ARM64 assembly. You can try it in your browser
+at [qala-lang.vercel.app](https://qala-lang.vercel.app).
 
 ## install
 
@@ -92,41 +88,37 @@ fn main() is io {
 
 `fibonacci` is marked `is pure`. It takes a value and returns a value. It cannot
 print, allocate, or crash. The compiler enforces this. `main` is marked `is io`
-because it prints to the console. The effects are right there in the signature.
-Reading the code tells you exactly what it does.
+because it prints to the console.
 
 This is the `fibonacci` example, one of six bundled programs you can open and
 run in the playground.
 
-## what Qala offers
+## what's in it
 
 **Effect annotations.** Functions declare their side effects: `is pure`,
-`is io`, `is alloc`, `is panic`. The compiler tracks these and catches
-violations. This is how Qala keeps its promise: what you say is what happens.
+`is io`, `is alloc`, `is panic`. The compiler tracks these and rejects a function
+that does more than it says.
 
 **Scope-bound defer.** `defer close(f)` runs when the current scope exits. The
-compiler warns if a resource is acquired without a matching cleanup. Resource
-management is explicit, visible, and verified.
+compiler warns if a resource is acquired without a matching cleanup.
 
 **Compile-time evaluation.** `comptime` blocks execute during compilation,
-embedding the result as a constant. One concept replaces macros, const generics,
-and metaprogramming.
+embedding the result as a constant.
 
 **Pipeline operator.** `|>` passes the left value as the first argument to the
-right function. Data flows left to right, the way you read it.
+right function, so a chain of calls reads from left to right.
 
 **Error handling.** `Result<T, E>` with `?` for propagation and `or` for inline
-fallbacks. Errors are values, not surprises.
+fallbacks.
 
-**Exhaustive matching.** `match` requires all enum variants covered. Guard
-clauses supported. The compiler tells you what you forgot.
+**Exhaustive matching.** `match` has to cover every enum variant, and a case can
+carry a guard clause.
 
 **Structural interfaces.** If a type has the right methods, it satisfies the
-interface. No ceremony.
+interface.
 
 **Immutable bindings.** `let` binds a value once. Bindings do not change, and
-there is no assignment statement. To get a new value, bind a new name. Fewer
-surprises.
+there is no assignment statement. To get a new value, bind a new name.
 
 **String interpolation.** `{expr}` inside strings evaluates and converts.
 
@@ -142,8 +134,7 @@ step through execution one instruction at a time.
 
 ## error messages
 
-Qala's compiler produces rich diagnostics with source context, underlines, and
-suggestions:
+The compiler shows the line, underlines the problem and suggests a fix:
 
 ```
 error: pure function `compute` calls io function `println`
