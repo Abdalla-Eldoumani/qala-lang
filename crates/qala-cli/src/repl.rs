@@ -1,9 +1,31 @@
 //! the interactive qala REPL -- a reedline loop driving a persistent VM.
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 
 use qala_compiler::vm::Vm;
-use reedline::{DefaultPrompt, FileBackedHistory, Reedline, Signal};
+use reedline::{FileBackedHistory, Prompt, PromptEditMode, PromptHistorySearch, Reedline, Signal};
+
+/// `qala> `. reedline's own prompt is the working directory and a clock.
+struct QalaPrompt;
+
+impl Prompt for QalaPrompt {
+    fn render_prompt_left(&self) -> Cow<'_, str> {
+        "qala".into()
+    }
+    fn render_prompt_right(&self) -> Cow<'_, str> {
+        "".into()
+    }
+    fn render_prompt_indicator(&self, _mode: PromptEditMode) -> Cow<'_, str> {
+        "> ".into()
+    }
+    fn render_prompt_multiline_indicator(&self) -> Cow<'_, str> {
+        "    > ".into()
+    }
+    fn render_prompt_history_search_indicator(&self, search: PromptHistorySearch) -> Cow<'_, str> {
+        format!("(search: {}) ", search.term).into()
+    }
+}
 
 /// run the interactive qala REPL. returns the process exit code.
 pub fn run_repl() -> std::process::ExitCode {
@@ -20,7 +42,6 @@ pub fn run_repl() -> std::process::ExitCode {
         Some(h) => Reedline::create().with_history(h),
         None => Reedline::create(),
     };
-    let prompt = DefaultPrompt::default();
 
     println!(
         "qala {} repl -- type a line, ctrl-d to exit",
@@ -28,7 +49,7 @@ pub fn run_repl() -> std::process::ExitCode {
     );
 
     loop {
-        match editor.read_line(&prompt) {
+        match editor.read_line(&QalaPrompt) {
             Ok(Signal::Success(line)) => {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
@@ -38,22 +59,21 @@ pub fn run_repl() -> std::process::ExitCode {
                 if trimmed == ":quit" || trimmed == ":q" {
                     break;
                 }
-                // evaluate the line against the persistent VM.
-                match vm.repl_eval(trimmed) {
-                    // render the result through the pub render_value method.
+                let result = vm.repl_eval(trimmed);
+                let output = vm.take_output().concat();
+                print!("{output}");
+                if !output.is_empty() && !output.ends_with('\n') {
+                    println!();
+                }
+                match result {
                     Ok(value) => {
                         let (rendered, type_name) = vm.render_value(value);
-                        // void lines render as "()": still printed; harmless.
-                        println!("{rendered} : {type_name}");
+                        if type_name != "void" {
+                            println!("{rendered} : {type_name}");
+                        }
                     }
-                    // a failed line: render the diagnostic, do NOT exit.
-                    // the VM already does not add a failed line to history.
-                    Err(err) => {
-                        eprint!(
-                            "{}",
-                            qala_compiler::diagnostics::Diagnostic::from(err).render("")
-                        );
-                    }
+                    // the line is right above, so the message is enough.
+                    Err(err) => eprintln!("error: {}", err.message()),
                 }
             }
             // ctrl-d ends the session cleanly.
