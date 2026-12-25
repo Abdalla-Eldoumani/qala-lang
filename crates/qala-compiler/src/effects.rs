@@ -1,169 +1,419 @@
-//! the effect lattice the type checker infers each function against, stored
-//! as a `u8` bitfield.
+//! effects: what a function can do besides hand back a value.
 //!
-//! Qala tracks four effects -- `Pure`, `Io`, `Alloc`, `Panic` -- but only the
-//! last three are stored explicitly: an empty bitfield IS pure. the lattice
-//! is the powerset of `{Io, Alloc, Panic}` ordered by subset; lattice height
-//! is 4 (the chain `pure -> +io -> +alloc -> +panic`). that height is what
-//! makes the typechecker's effect fixed-point loop terminate -- a monotonic ascent on
-//! a finite lattice of height `h` converges in at most `h - 1` rounds
-//! (Davey & Priestley), so the iteration is guaranteed to settle in <= 3
-//! rounds regardless of call-graph shape.
+//! there are three. `io` prints or touches a file, `alloc` grows or shrinks an
+//! array somebody else can see, and `panic` stops the program with `assert`. a
+//! function that does none of them is `pure`.
 //!
-//! the u8 repr is chosen because every operation the type checker needs
-//! collapses to a single machine op:
-//! - `union` is a bitwise `|`
-//! - `is_subset_of` is one mask: `(self & !other) == 0`
-//! - equality is a one-byte compare
+//! nobody has to write them down. the type checker lists the calls every
+//! function makes (a [`Body`]), and [`Effects::work_out`] goes round that list
+//! giving each function the effects of whatever it calls, until a whole round
+//! changes nothing. effects travel one call up per round, so sixteen functions
+//! that call each other in a line, with a `println` at the bottom, can take
+//! sixteen rounds. it always ends: every round but the last gives some function
+//! an effect it didn't have, and there are only three to give.
 //!
-//! diagnostics need a deterministic textual form -- the renderer must produce
-//! byte-identical output for the same set every time. [`EffectSet::display`]
-//! enumerates the flags in fixed (Io, Alloc, Panic) order and renders an
-//! empty set as `"pure"`. that wording is the contract the
-//! `EffectViolation` diagnostic wording depends on.
+//! a function that does write `is pure` or `is io` has made a promise, and
+//! [`Effects::broken_promises`] checks each of its calls against it.
 //!
-//! this file depends only on `core::fmt`. no inference logic lives here --
-//! the type checker builds an [`EffectSet`] from each function's body; this
-//! module just provides the data and its operations.
+//! functions can also be passed around, so their types carry effects too. that
+//! is what [`Latent`] is for.
 
-/// the `Io` flag's bit in [`EffectSet`]'s u8 repr.
-///
-/// the specific bit value is the one implementation detail to lock here -- the
-/// type checker's fixed-point loop only cares that ascent is monotonic, but the
-/// renderer's tests pin the bit layout so a regression in `union` (e.g.
-/// accidentally swapping the io and alloc constants) shows up as a clear
-/// `display()` test failure.
-const IO: u8 = 0b001;
+use crate::errors::QalaError;
+use crate::span::Span;
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::fmt;
 
-/// the `Alloc` flag's bit in [`EffectSet`]'s u8 repr.
-const ALLOC: u8 = 0b010;
-
-/// the `Panic` flag's bit in [`EffectSet`]'s u8 repr.
-const PANIC: u8 = 0b100;
-
-/// the set of effects a function performs.
-///
-/// an empty set IS pure -- `Pure` is implicit, not a stored flag. the u8 repr
-/// makes `union` a single `|` op, `is_subset_of` a single mask, and equality a
-/// one-byte compare. instances are immutable; every operation returns a fresh
-/// [`EffectSet`] rather than mutating in place. `Copy` matters because the
-/// type checker stores an [`EffectSet`] on every typed function and reads it
-/// at every call site; one byte is cheaper to copy than to reference.
-///
-/// `Default` derives `EffectSet(0)`, which equals [`EffectSet::pure`] -- the
-/// type checker initialises every unannotated function at the bottom of the
-/// lattice and unions upward during fixed-point ascent.
+/// some of `io`, `alloc` and `panic`. the empty set is `pure`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct EffectSet(u8);
 
+/// every effect by itself, in the order they are always written.
+const EACH: [(EffectSet, &str); 3] = [
+    (EffectSet(0b001), "io"),
+    (EffectSet(0b010), "alloc"),
+    (EffectSet(0b100), "panic"),
+];
+
 impl EffectSet {
-    /// the empty set: no flags set, the lattice bottom.
-    ///
-    /// equivalent to `is pure` annotated functions. constructing a function's
-    /// initial [`EffectSet`] for fixed-point ascent starts here.
-    pub fn pure() -> Self {
+    pub const fn pure() -> Self {
         Self(0)
     }
 
-    /// every flag set: the lattice top.
-    ///
-    /// used as the upper bound for the unannotated-caller fallback: when the
-    /// type checker calls a function it cannot resolve a signature for, it
-    /// treats the call as producing `full()` so an annotated caller's check
-    /// fails closed rather than silently accepting.
-    pub fn full() -> Self {
-        Self(IO | ALLOC | PANIC)
+    /// everything at once.
+    pub const fn full() -> Self {
+        Self(0b111)
     }
 
-    /// the singleton set `{Io}`.
-    pub fn io() -> Self {
-        Self(IO)
+    pub const fn io() -> Self {
+        EACH[0].0
     }
 
-    /// the singleton set `{Alloc}`.
-    pub fn alloc() -> Self {
-        Self(ALLOC)
+    pub const fn alloc() -> Self {
+        EACH[1].0
     }
 
-    /// the singleton set `{Panic}`.
-    pub fn panic() -> Self {
-        Self(PANIC)
+    pub const fn panic() -> Self {
+        EACH[2].0
     }
 
-    /// is the `Io` flag set?
-    pub fn has_io(self) -> bool {
-        self.0 & IO != 0
-    }
-
-    /// is the `Alloc` flag set?
-    pub fn has_alloc(self) -> bool {
-        self.0 & ALLOC != 0
-    }
-
-    /// is the `Panic` flag set?
-    pub fn has_panic(self) -> bool {
-        self.0 & PANIC != 0
-    }
-
-    /// is this the empty set?
-    ///
-    /// true iff no flags are set. an `is pure`-annotated function's effect
-    /// set is exactly this case.
     pub fn is_pure(self) -> bool {
         self.0 == 0
     }
 
-    /// the lattice join: the union of `self`'s flags and `other`'s flags.
-    ///
-    /// idempotent (`a.union(a) == a`), commutative (`a.union(b) == b.union(a)`),
-    /// and associative. these properties are what guarantee the
-    /// effect fixed-point loop converges monotonically.
     pub fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
 
-    /// is every flag set in `self` also set in `other`?
-    ///
-    /// reflexive (`a.is_subset_of(a) == true`), antisymmetric (`a ⊆ b` and
-    /// `b ⊆ a` implies `a == b`), and transitive. the type checker's
-    /// annotation check is `inferred.is_subset_of(annotated)` -- the inferred
-    /// effect of the body must not exceed what the annotation allows.
     pub fn is_subset_of(self, other: Self) -> bool {
-        (self.0 & !other.0) == 0
+        self.0 & !other.0 == 0
     }
 
-    /// the canonical comma-joined rendering for diagnostics.
-    ///
-    /// flags appear in fixed `(Io, Alloc, Panic)` order regardless of how the
-    /// set was constructed, so `io().union(alloc())` and
-    /// `alloc().union(io())` both render `"io, alloc"`. an empty set renders
-    /// `"pure"`. this is the determinism contract the renderer's
-    /// byte-identical-output tests depend on.
-    pub fn display(&self) -> String {
+    /// what `self` has and `other` doesn't.
+    pub fn minus(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    /// the effects in this set, one by one.
+    pub fn each(self) -> impl Iterator<Item = Self> {
+        EACH.into_iter()
+            .map(|(one, _)| one)
+            .filter(move |one| one.is_subset_of(self))
+    }
+
+    /// `["io", "alloc"]`, or `["pure"]` for the empty set.
+    pub fn names(self) -> Vec<&'static str> {
         if self.is_pure() {
-            return "pure".to_string();
+            return vec!["pure"];
         }
-        let mut parts: Vec<&'static str> = Vec::with_capacity(3);
-        if self.has_io() {
-            parts.push("io");
-        }
-        if self.has_alloc() {
-            parts.push("alloc");
-        }
-        if self.has_panic() {
-            parts.push("panic");
-        }
-        parts.join(", ")
+        EACH.into_iter()
+            .filter(|(one, _)| one.is_subset_of(self))
+            .map(|(_, name)| name)
+            .collect()
+    }
+
+    /// the way it is written after `is`: `io, alloc`.
+    pub fn display(&self) -> String {
+        self.names().join(", ")
     }
 }
 
-impl core::fmt::Display for EffectSet {
-    /// delegate to [`EffectSet::display`] so `format!("{e}")` produces the
-    /// canonical comma-joined form. lets `EffectViolation` messages
-    /// interpolate effect sets without an explicit `.display()` call at every
-    /// site.
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl fmt::Display for EffectSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.display())
+    }
+}
+
+/// a function of the program by name: `area`, or `Circle.area` for a method.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FnKey {
+    pub type_name: Option<String>,
+    pub name: String,
+}
+
+impl fmt::Display for FnKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.type_name {
+            Some(ty) => write!(f, "{ty}.{}", self.name),
+            None => f.write_str(&self.name),
+        }
+    }
+}
+
+/// what calling something can do, as far as its type tells.
+///
+/// a type like `fn(i64) -> i64 is io` settles it. so does being a builtin. when
+/// the value is one of the program's own functions, the type only remembers
+/// which ones it might be, because what they do isn't known until every body
+/// has been read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Latent {
+    /// `None` when nobody said. that counts as every effect.
+    pub known: Option<EffectSet>,
+    pub of: BTreeSet<FnKey>,
+}
+
+impl Latent {
+    pub fn known(effect: EffectSet) -> Self {
+        Latent {
+            known: Some(effect),
+            of: BTreeSet::new(),
+        }
+    }
+
+    pub fn unsaid() -> Self {
+        Latent {
+            known: None,
+            of: BTreeSet::new(),
+        }
+    }
+
+    pub fn function(key: FnKey) -> Self {
+        Latent {
+            known: Some(EffectSet::pure()),
+            of: BTreeSet::from([key]),
+        }
+    }
+
+    /// what a value that could be either of the two can do.
+    pub fn or(&self, other: &Latent) -> Self {
+        Latent {
+            known: self.known.zip(other.known).map(|(a, b)| a.union(b)),
+            of: self.of.union(&other.of).cloned().collect(),
+        }
+    }
+}
+
+/// one call inside a function.
+#[derive(Debug, Clone)]
+pub struct Call {
+    /// the callee as the source spells it: `println`, `p.show`, `f`.
+    pub name: String,
+    pub span: Span,
+    pub effect: Latent,
+    /// the callee's type, when nobody wrote an effect on it. the error asks
+    /// for one.
+    pub unsaid: Option<String>,
+}
+
+/// a function, what it says after `is`, and every call it makes.
+#[derive(Debug, Clone)]
+pub struct Body {
+    pub key: FnKey,
+    pub span: Span,
+    pub says: Option<EffectSet>,
+    pub calls: Vec<Call>,
+}
+
+/// a function value going somewhere that limits what it may do, like a
+/// parameter typed `fn(i64) -> i64 is pure`.
+#[derive(Debug, Clone)]
+pub struct Flow {
+    pub name: String,
+    pub span: Span,
+    pub from: Latent,
+    pub into: Latent,
+    /// what sets the limit: `a function here`, or the interface's method.
+    pub place: String,
+    /// this is not about `name` itself, but about a function it will be called
+    /// with.
+    pub is_argument: bool,
+}
+
+/// every function of a program and what it does.
+#[derive(Debug, Clone, Default)]
+pub struct Effects {
+    pub bodies: Vec<Body>,
+    does: Vec<EffectSet>,
+    index: HashMap<FnKey, usize>,
+}
+
+/// one link of the chain that brings an effect in: `call`, made inside `body`.
+pub struct Step<'a> {
+    pub body: &'a Body,
+    pub call: &'a Call,
+}
+
+impl Effects {
+    pub fn work_out(bodies: Vec<Body>) -> Self {
+        let mut index = HashMap::new();
+        for (i, body) in bodies.iter().enumerate() {
+            index.entry(body.key.clone()).or_insert(i);
+        }
+        let mut effects = Effects {
+            does: vec![EffectSet::pure(); bodies.len()],
+            bodies,
+            index,
+        };
+        loop {
+            let mut changed = false;
+            for i in 0..effects.bodies.len() {
+                let now = effects.bodies[i]
+                    .calls
+                    .iter()
+                    .fold(EffectSet::pure(), |all, call| {
+                        all.union(effects.of(&call.effect))
+                    });
+                if now != effects.does[i] {
+                    effects.does[i] = now;
+                    changed = true;
+                }
+            }
+            if !changed {
+                return effects;
+            }
+        }
+    }
+
+    /// what the calls in a function's body add up to.
+    pub fn does(&self, key: &FnKey) -> EffectSet {
+        match self.index.get(key) {
+            Some(&i) => self.does[i],
+            None => EffectSet::full(),
+        }
+    }
+
+    fn says(&self, key: &FnKey) -> Option<EffectSet> {
+        self.index.get(key).and_then(|&i| self.bodies[i].says)
+    }
+
+    /// everything a call can do. a function counts for what it does and for
+    /// what it says, so `fn save() is io {}` is io before anyone writes it.
+    pub fn of(&self, latent: &Latent) -> EffectSet {
+        let known = latent.known.unwrap_or(EffectSet::full());
+        latent.of.iter().fold(known, |all, key| {
+            all.union(self.does(key))
+                .union(self.says(key).unwrap_or_default())
+        })
+    }
+
+    /// like [`of`](Self::of), but a function that says what it does is taken at
+    /// its word. if the word is wrong, the error belongs in that function and
+    /// not in everyone who believed it.
+    fn word(&self, latent: &Latent) -> EffectSet {
+        let known = latent.known.unwrap_or(EffectSet::full());
+        latent.of.iter().fold(known, |all, key| {
+            all.union(self.says(key).unwrap_or(self.does(key)))
+        })
+    }
+
+    /// the calls that do more than the function around them says.
+    pub fn broken_promises(&self) -> Vec<QalaError> {
+        let mut errors = Vec::new();
+        for body in &self.bodies {
+            let Some(says) = body.says else { continue };
+            for call in &body.calls {
+                let effect = self.word(&call.effect);
+                if effect.is_subset_of(says) {
+                    continue;
+                }
+                errors.push(match &call.unsaid {
+                    Some(ty) => QalaError::UnknownEffect {
+                        span: call.span,
+                        caller: body.key.to_string(),
+                        caller_effect: says,
+                        callee: call.name.clone(),
+                        callee_type: ty.clone(),
+                    },
+                    None => QalaError::EffectViolation {
+                        span: call.span,
+                        caller: body.key.to_string(),
+                        caller_effect: says,
+                        callee: call.name.clone(),
+                        callee_effect: effect,
+                        chain: self.chain(&call.name, &call.effect, effect.minus(says)),
+                    },
+                });
+            }
+        }
+        errors
+    }
+
+    /// the function values that ended up somewhere they do too much for.
+    pub fn misplaced(&self, flows: &[Flow]) -> Vec<QalaError> {
+        flows
+            .iter()
+            .filter_map(|flow| {
+                let does = self.word(&flow.from);
+                let allowed = self.of(&flow.into);
+                if does.is_subset_of(allowed) {
+                    return None;
+                }
+                let mut chain = self.chain(&flow.name, &flow.from, does.minus(allowed));
+                if flow.is_argument && !chain.is_empty() {
+                    chain.remove(0);
+                }
+                Some(QalaError::EffectMismatch {
+                    span: flow.span,
+                    name: flow.name.clone(),
+                    does: flow.from.known.map(|_| does),
+                    place: flow.place.clone(),
+                    is_argument: flow.is_argument,
+                    allowed,
+                    chain,
+                })
+            })
+            .collect()
+    }
+
+    /// calls inside `comptime`, where only pure functions can run.
+    pub fn impure(&self, calls: &[Call]) -> Vec<QalaError> {
+        calls
+            .iter()
+            .filter(|call| !self.word(&call.effect).is_pure())
+            .map(|call| QalaError::ComptimeEffectViolation {
+                span: call.span,
+                fn_name: call.name.clone(),
+                effect: self.word(&call.effect),
+            })
+            .collect()
+    }
+
+    /// how `extra` gets into a call, by name: `helper`, `log`, `println`. empty
+    /// when the callee is the cause itself.
+    fn chain(&self, name: &str, latent: &Latent, extra: EffectSet) -> Vec<String> {
+        let Some(effect) = extra.each().next() else {
+            return Vec::new();
+        };
+        if latent.known.is_none_or(|known| effect.is_subset_of(known)) {
+            return Vec::new();
+        }
+        let shortest = latent
+            .of
+            .iter()
+            .filter(|key| effect.is_subset_of(self.says(key).unwrap_or(self.does(key))))
+            .map(|key| {
+                let mut names = vec![name.to_string()];
+                if key.to_string() != name {
+                    names.push(key.to_string());
+                }
+                if self.says(key).is_none() {
+                    names.extend(self.why(key, effect).iter().map(|s| s.call.name.clone()));
+                }
+                names
+            })
+            .min_by_key(Vec::len);
+        shortest.filter(|names| names.len() > 1).unwrap_or_default()
+    }
+
+    /// the shortest way from `key` down to the call that causes `effect`.
+    /// empty when `key` doesn't have it.
+    pub fn why(&self, key: &FnKey, effect: EffectSet) -> Vec<Step<'_>> {
+        let Some(&start) = self.index.get(key) else {
+            return Vec::new();
+        };
+        // the call each function was reached by, for walking back up.
+        let mut reached: HashMap<usize, Option<(usize, usize)>> = HashMap::from([(start, None)]);
+        let mut queue = VecDeque::from([start]);
+        while let Some(at) = queue.pop_front() {
+            for (n, call) in self.bodies[at].calls.iter().enumerate() {
+                let brings = |set: EffectSet| effect.is_subset_of(set);
+                let ends_here = brings(call.effect.known.unwrap_or(EffectSet::full()))
+                    || call.effect.of.iter().any(|key| {
+                        !brings(self.does(key)) && brings(self.says(key).unwrap_or_default())
+                    });
+                if ends_here {
+                    let mut steps = Vec::new();
+                    let mut link = Some((at, n));
+                    while let Some((body, call)) = link {
+                        let body = &self.bodies[body];
+                        steps.push(Step {
+                            body,
+                            call: &body.calls[call],
+                        });
+                        link = reached[&self.index[&body.key]];
+                    }
+                    steps.reverse();
+                    return steps;
+                }
+                for next in call.effect.of.iter().filter_map(|key| self.index.get(key)) {
+                    if brings(self.does[*next]) && !reached.contains_key(next) {
+                        reached.insert(*next, Some((at, n)));
+                        queue.push_back(*next);
+                    }
+                }
+            }
+        }
+        Vec::new()
     }
 }
 
@@ -171,231 +421,90 @@ impl core::fmt::Display for EffectSet {
 mod tests {
     use super::*;
 
-    #[test]
-    fn pure_has_no_flags_set() {
-        let p = EffectSet::pure();
-        assert!(p.is_pure());
-        assert!(!p.has_io());
-        assert!(!p.has_alloc());
-        assert!(!p.has_panic());
+    fn key(name: &str) -> FnKey {
+        FnKey {
+            type_name: None,
+            name: name.to_string(),
+        }
     }
 
-    #[test]
-    fn io_singleton_carries_only_io() {
-        let e = EffectSet::io();
-        assert!(e.has_io());
-        assert!(!e.has_alloc());
-        assert!(!e.has_panic());
-        assert!(!e.is_pure());
-    }
-
-    #[test]
-    fn alloc_singleton_carries_only_alloc() {
-        let e = EffectSet::alloc();
-        assert!(!e.has_io());
-        assert!(e.has_alloc());
-        assert!(!e.has_panic());
-        assert!(!e.is_pure());
-    }
-
-    #[test]
-    fn panic_singleton_carries_only_panic() {
-        let e = EffectSet::panic();
-        assert!(!e.has_io());
-        assert!(!e.has_alloc());
-        assert!(e.has_panic());
-        assert!(!e.is_pure());
-    }
-
-    #[test]
-    fn full_has_every_flag_set() {
-        let e = EffectSet::full();
-        assert!(e.has_io());
-        assert!(e.has_alloc());
-        assert!(e.has_panic());
-        assert!(!e.is_pure());
-    }
-
-    #[test]
-    fn union_with_pure_returns_the_other_set() {
-        // pure() is the lattice bottom; unioning with it is the identity.
-        assert_eq!(EffectSet::pure().union(EffectSet::io()), EffectSet::io(),);
-        assert_eq!(EffectSet::io().union(EffectSet::pure()), EffectSet::io(),);
-        assert_eq!(
-            EffectSet::pure().union(EffectSet::full()),
-            EffectSet::full(),
-        );
-    }
-
-    #[test]
-    fn union_combines_distinct_flags() {
-        let io_alloc = EffectSet::io().union(EffectSet::alloc());
-        assert!(io_alloc.has_io());
-        assert!(io_alloc.has_alloc());
-        assert!(!io_alloc.has_panic());
-    }
-
-    #[test]
-    fn union_is_commutative() {
-        // a sample of pairs: union should give the same set regardless of
-        // argument order.
-        let pairs = [
-            (EffectSet::pure(), EffectSet::io()),
-            (EffectSet::io(), EffectSet::alloc()),
-            (EffectSet::alloc(), EffectSet::panic()),
-            (EffectSet::io(), EffectSet::full()),
-            (EffectSet::pure(), EffectSet::full()),
-        ];
-        for (a, b) in pairs {
-            assert_eq!(
-                a.union(b),
-                b.union(a),
-                "union not commutative on {a:?} and {b:?}"
-            );
+    /// a function whose calls are the named functions, or `println`.
+    fn body(name: &str, says: Option<EffectSet>, calls: &[&str]) -> Body {
+        Body {
+            key: key(name),
+            span: Span::new(0, 0),
+            says,
+            calls: calls
+                .iter()
+                .map(|callee| Call {
+                    name: callee.to_string(),
+                    span: Span::new(0, 0),
+                    effect: match *callee {
+                        "println" => Latent::known(EffectSet::io()),
+                        other => Latent::function(key(other)),
+                    },
+                    unsaid: None,
+                })
+                .collect(),
         }
     }
 
     #[test]
-    fn union_is_idempotent() {
-        // a.union(a) == a -- the lattice property the fixed-point loop relies on.
-        let samples = [
-            EffectSet::pure(),
-            EffectSet::io(),
-            EffectSet::alloc(),
-            EffectSet::panic(),
-            EffectSet::io().union(EffectSet::alloc()),
-            EffectSet::full(),
-        ];
-        for s in samples {
-            assert_eq!(s.union(s), s, "union not idempotent on {s:?}");
-        }
-    }
-
-    #[test]
-    fn is_subset_of_matches_lattice_subset_semantics() {
-        // pure is a subset of everything; full is a subset only of itself.
-        assert!(EffectSet::pure().is_subset_of(EffectSet::full()));
-        assert!(!EffectSet::full().is_subset_of(EffectSet::pure()));
-        // io ⊆ {io, alloc}
-        let io_alloc = EffectSet::io().union(EffectSet::alloc());
-        assert!(EffectSet::io().is_subset_of(io_alloc));
-        // {io, alloc} ⊄ {io}
-        assert!(!io_alloc.is_subset_of(EffectSet::io()));
-        // disjoint singletons are not subsets of each other.
-        assert!(!EffectSet::io().is_subset_of(EffectSet::alloc()));
-        assert!(!EffectSet::alloc().is_subset_of(EffectSet::io()));
-    }
-
-    #[test]
-    fn is_subset_of_is_reflexive() {
-        // a ⊆ a for every a in the sample.
-        let samples = [
-            EffectSet::pure(),
-            EffectSet::io(),
-            EffectSet::alloc(),
-            EffectSet::panic(),
-            EffectSet::io().union(EffectSet::alloc()),
-            EffectSet::io().union(EffectSet::panic()),
-            EffectSet::alloc().union(EffectSet::panic()),
-            EffectSet::full(),
-        ];
-        for s in samples {
-            assert!(s.is_subset_of(s), "subset reflexivity failure on {s:?}");
-        }
-    }
-
-    #[test]
-    fn display_renders_each_set_in_fixed_io_alloc_panic_order() {
-        // the determinism contract: enumerate flags in (Io, Alloc, Panic)
-        // order regardless of which order they were unioned in.
+    fn effects_are_written_in_one_order() {
+        let set = EffectSet::panic().union(EffectSet::io());
+        assert_eq!(set.display(), "io, panic");
         assert_eq!(EffectSet::pure().display(), "pure");
-        assert_eq!(EffectSet::io().display(), "io");
-        assert_eq!(EffectSet::alloc().display(), "alloc");
-        assert_eq!(EffectSet::panic().display(), "panic");
-        // io appears before alloc in the rendered string, even when alloc was
-        // the left-hand argument to union.
-        assert_eq!(
-            EffectSet::io().union(EffectSet::alloc()).display(),
-            "io, alloc",
-        );
-        assert_eq!(
-            EffectSet::alloc().union(EffectSet::io()).display(),
-            "io, alloc",
-        );
-        assert_eq!(
-            EffectSet::io().union(EffectSet::panic()).display(),
-            "io, panic",
-        );
-        assert_eq!(
-            EffectSet::alloc().union(EffectSet::panic()).display(),
-            "alloc, panic",
-        );
-        assert_eq!(EffectSet::full().display(), "io, alloc, panic");
     }
 
     #[test]
-    fn display_trait_matches_display_method() {
-        // the `Display` impl must produce the same bytes as `.display()` so
-        // `format!("{e}")` is interchangeable with `e.display()` at call
-        // sites like the `EffectViolation` message construction.
-        let cases = [
-            EffectSet::pure(),
-            EffectSet::io(),
-            EffectSet::alloc(),
-            EffectSet::panic(),
-            EffectSet::io().union(EffectSet::alloc()),
-            EffectSet::full(),
-        ];
-        for e in cases {
-            assert_eq!(format!("{e}"), e.display(), "Display mismatch on {e:?}");
-        }
+    fn an_effect_climbs_a_chain_of_any_length() {
+        // callers first, so every round moves the effect up by one function.
+        let mut bodies: Vec<Body> = (0..200)
+            .map(|i| body(&format!("f{i}"), None, &[&format!("f{}", i + 1)]))
+            .collect();
+        bodies.push(body("f200", None, &["println"]));
+        let effects = Effects::work_out(bodies);
+        assert_eq!(effects.does(&key("f0")), EffectSet::io());
+        assert_eq!(effects.why(&key("f0"), EffectSet::io()).len(), 201);
     }
 
     #[test]
-    fn equality_distinguishes_distinct_sets() {
-        assert_eq!(EffectSet::pure(), EffectSet::pure());
-        assert_ne!(EffectSet::io(), EffectSet::alloc());
-        assert_ne!(EffectSet::pure(), EffectSet::io());
-        // commutativity-of-union implies equality regardless of construction
-        // order.
+    fn functions_that_call_each_other_share_effects() {
+        let effects = Effects::work_out(vec![
+            body("even", None, &["odd"]),
+            body("odd", None, &["even", "println"]),
+            body("alone", None, &["alone"]),
+        ]);
+        assert_eq!(effects.does(&key("even")), EffectSet::io());
+        assert_eq!(effects.does(&key("alone")), EffectSet::pure());
+    }
+
+    #[test]
+    fn why_takes_the_shortest_way_down() {
+        let effects = Effects::work_out(vec![
+            body("top", None, &["long", "short"]),
+            body("long", None, &["middle"]),
+            body("middle", None, &["println"]),
+            body("short", None, &["println"]),
+        ]);
+        let steps = effects.why(&key("top"), EffectSet::io());
+        let names: Vec<&str> = steps.iter().map(|s| s.call.name.as_str()).collect();
+        assert_eq!(names, ["short", "println"]);
+        assert!(effects.why(&key("top"), EffectSet::alloc()).is_empty());
+    }
+
+    #[test]
+    fn a_wrong_promise_is_reported_where_it_is_made() {
+        let effects = Effects::work_out(vec![
+            body("believer", Some(EffectSet::pure()), &["liar"]),
+            body("liar", Some(EffectSet::pure()), &["println"]),
+        ]);
+        let errors = effects.broken_promises();
+        assert_eq!(errors.len(), 1);
         assert_eq!(
-            EffectSet::io().union(EffectSet::alloc()),
-            EffectSet::alloc().union(EffectSet::io()),
+            errors[0].message(),
+            "pure function `liar` calls io function `println`"
         );
-        // EffectSet::default() equals pure().
-        assert_eq!(EffectSet::default(), EffectSet::pure());
-    }
-
-    #[test]
-    fn monotonic_ascent_converges_in_at_most_three_rounds() {
-        // the typechecker's effect fixed-point relies on this property: starting
-        // from pure(), unioning with full() reaches full() in one round. starting
-        // from a single flag, reaching full() takes at most 2 more rounds. the
-        // lattice has height 4 (chains pure -> +io -> +alloc -> +panic at most),
-        // so the loop terminates regardless of input order.
-        let mut e = EffectSet::pure();
-        let target = EffectSet::full();
-        let mut rounds = 0;
-        while e != target {
-            e = e.union(target);
-            rounds += 1;
-            assert!(
-                rounds <= 3,
-                "should converge within 3 rounds; took {rounds}"
-            );
-        }
-        assert!(rounds <= 3);
-
-        // also verify the worst-case chain: ascend one flag per round.
-        let chain = [EffectSet::io(), EffectSet::alloc(), EffectSet::panic()];
-        let mut e = EffectSet::pure();
-        let mut rounds = 0;
-        for step in chain {
-            e = e.union(step);
-            rounds += 1;
-        }
-        assert_eq!(e, EffectSet::full());
-        // three rounds to ascend the full chain: pure -> +io -> +alloc -> +panic.
-        assert_eq!(rounds, 3);
+        assert_eq!(effects.does(&key("believer")), EffectSet::io());
     }
 }
