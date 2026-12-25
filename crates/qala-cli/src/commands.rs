@@ -1,178 +1,145 @@
-//! the `run`, `check`, and `build` subcommand handlers.
-//!
-//! each handler returns a [`std::process::ExitCode`]: `SUCCESS` (0) when the
-//! command did its job, `from(1)` on any qala-level failure. every error path
-//! renders a diagnostic to stderr -- never a bare panic, never an unfinished
-//! placeholder. program output goes to stdout; diagnostics go to stderr.
+//! `qala run`, `qala check` and `qala build`. what a program prints goes to
+//! stdout, and everything about the program goes to stderr. the exit code is 1
+//! when there was an error.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use qala_compiler::chunk::Program;
 use qala_compiler::diagnostics::Diagnostic;
+use qala_compiler::errors::QalaError;
+use qala_compiler::lexer::Lexer;
+use qala_compiler::parser::Parser;
+use qala_compiler::typechecker::check_program;
+use qala_compiler::typed_ast::TypedAst;
 use qala_compiler::vm::{StepOutcome, Vm};
+use qala_compiler::{arm64, codegen};
 
 use crate::Target;
-use crate::diagnostics::{render_errors, render_warnings};
-use crate::pipeline;
 
-/// compile and run a qala program: print its console output to stdout, exit 0.
-///
-/// on a file-read failure, a compile error, or a runtime fault, render the
-/// diagnostic to stderr and exit non-zero. warnings render to stderr but do
-/// not block -- the VM still runs.
-pub fn run(file: &Path) -> ExitCode {
-    let src = match std::fs::read_to_string(file) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("error: cannot read '{}': {e}", file.display());
-            return ExitCode::from(1);
+/// something went wrong and is already on stderr.
+struct Failed;
+
+struct Source {
+    path: String,
+    text: String,
+}
+
+impl Source {
+    fn read(file: &Path) -> Result<Source, Failed> {
+        let path = file.display().to_string();
+        match std::fs::read_to_string(file) {
+            Ok(text) => Ok(Source { path, text }),
+            Err(e) => {
+                eprintln!("error: cannot read '{path}': {e}");
+                Err(Failed)
+            }
         }
-    };
-
-    let compiled = match pipeline::compile_source(&src) {
-        Ok(c) => c,
-        Err(errors) => {
-            eprint!("{}", render_errors(&errors, &src));
-            return ExitCode::from(1);
-        }
-    };
-
-    // warnings never block; render them to stderr before running.
-    if !compiled.warnings.is_empty() {
-        eprint!("{}", render_warnings(&compiled.warnings, &src));
     }
 
-    let mut vm = Vm::new(compiled.program, src.clone());
+    fn report(&self, diagnostics: impl IntoIterator<Item = Diagnostic>) {
+        for diagnostic in diagnostics {
+            let text = diagnostic.render(&self.path, &self.text);
+            // `eprintln!` would panic when nobody reads the rest, like `| head`.
+            let _ = writeln!(std::io::stderr(), "{text}");
+        }
+    }
+
+    fn fail(&self, errors: Vec<QalaError>) -> Failed {
+        self.report(errors.into_iter().map(Diagnostic::from));
+        Failed
+    }
+
+    fn check(&self) -> Result<TypedAst, Failed> {
+        let tokens = Lexer::tokenize(&self.text).map_err(|e| self.fail(vec![e]))?;
+        let ast = Parser::parse(&tokens).map_err(|e| self.fail(vec![e]))?;
+        let (typed, errors, warnings) = check_program(&ast, &self.text);
+        let result = match errors.is_empty() {
+            true => Ok(typed),
+            false => Err(self.fail(errors)),
+        };
+        self.report(warnings.iter().map(Diagnostic::from));
+        result
+    }
+
+    fn compile(&self) -> Result<Program, Failed> {
+        let typed = self.check()?;
+        let program = codegen::compile_program(&typed, &self.text);
+        let mut program = program.map_err(|errors| self.fail(errors))?;
+        program.optimize();
+        Ok(program)
+    }
+}
+
+fn exit_code(result: Result<(), Failed>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(Failed) => ExitCode::from(1),
+    }
+}
+
+/// what `open` does in a program that runs here.
+pub fn open_file(path: &str) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))
+}
+
+pub fn run(file: &Path) -> ExitCode {
+    exit_code(run_file(file))
+}
+
+fn run_file(file: &Path) -> Result<(), Failed> {
+    let source = Source::read(file)?;
+    let mut vm = Vm::new(source.compile()?, source.text.clone());
+    vm.open_file = open_file;
     let mut stdout = std::io::stdout().lock();
     loop {
         let step = vm.step();
         // print as the program goes, so a crash or an endless loop still shows
         // what came before it.
         for text in vm.take_output() {
-            if stdout.write_all(text.as_bytes()).is_err() {
-                // the reader went away (`qala run x.qala | head`).
-                return ExitCode::from(1);
-            }
+            // this fails when the reader has seen enough, like `| head`.
+            stdout.write_all(text.as_bytes()).map_err(|_| Failed)?;
         }
         match step {
             Ok(StepOutcome::Ran) => {}
-            Ok(StepOutcome::Halted) => return ExitCode::SUCCESS,
-            Err(err) => {
+            Ok(StepOutcome::Halted) => break,
+            Err(error) => {
                 let _ = stdout.flush();
-                eprint!("{}", Diagnostic::from(err).render(&src));
-                return ExitCode::from(1);
+                return Err(source.fail(vec![error]));
             }
         }
     }
+    let _ = stdout.flush();
+    for leak in vm.leaks() {
+        eprintln!("warning: {leak}");
+    }
+    Ok(())
 }
 
-/// type-check a qala program without running it: lex + parse + typecheck only.
-///
-/// renders errors and warnings to stderr. exits 0 if it type-checks, non-zero
-/// on a type error. never codegens and never runs the VM, so no program output
-/// reaches stdout.
 pub fn check(file: &Path) -> ExitCode {
-    let src = match std::fs::read_to_string(file) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("error: cannot read '{}': {e}", file.display());
-            return ExitCode::from(1);
-        }
-    };
-
-    // stages 1-3 only -- never compile_source, never a Vm.
-    let (errors, warnings) = pipeline::check_source(&src);
-    if !errors.is_empty() {
-        eprint!("{}", render_errors(&errors, &src));
-    }
-    if !warnings.is_empty() {
-        eprint!("{}", render_warnings(&warnings, &src));
-    }
-
-    if errors.is_empty() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(1)
-    }
+    exit_code(Source::read(file).and_then(|source| source.check().map(|_| ())))
 }
 
-/// compile a qala program and write its output artifact.
-///
-/// `--target bytecode` (the default) writes the optimized bytecode disassembly
-/// to a `.qbc` file. `--target arm64` compiles the program through the ARM64
-/// backend and writes the emitted AArch64 assembly text to a `.s` file. either
-/// way, `-o` / `--output` overrides the artifact path; an unsupported
-/// construct or a compile error renders a diagnostic to stderr and exits
-/// non-zero.
+/// write a program's bytecode as a listing, or its AArch64 assembly.
 pub fn build(file: &Path, target: Target, output: Option<PathBuf>) -> ExitCode {
-    // arm64 has its own flow: read the file, typecheck, run the ARM64 backend,
-    // write the .s assembly artifact.
-    if target == Target::Arm64 {
-        let src = match std::fs::read_to_string(file) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("error: cannot read '{}': {e}", file.display());
-                return ExitCode::from(1);
-            }
-        };
-        let typed = match pipeline::typecheck_source(&src) {
-            Ok(t) => t,
-            Err(errors) => {
-                eprint!("{}", render_errors(&errors, &src));
-                return ExitCode::from(1);
-            }
-        };
-        let assembly = match qala_compiler::arm64::compile_arm64(&typed, &src) {
-            Ok(asm) => asm,
-            Err(errors) => {
-                eprint!("{}", render_errors(&errors, &src));
-                return ExitCode::from(1);
-            }
-        };
-        // the artifact path: the -o override, else the source path with a .s
-        // extension. `.s` is the universally recognized assembly-source suffix.
-        let out_path = match output {
-            Some(p) => p,
-            None => file.with_extension("s"),
-        };
-        if let Err(e) = std::fs::write(&out_path, assembly) {
-            eprintln!("error: cannot write '{}': {e}", out_path.display());
-            return ExitCode::from(1);
+    exit_code(build_file(file, target, output))
+}
+
+fn build_file(file: &Path, target: Target, output: Option<PathBuf>) -> Result<(), Failed> {
+    let source = Source::read(file)?;
+    let (extension, text) = match target {
+        Target::Bytecode => ("qbc", source.compile()?.disassemble()),
+        Target::Arm64 => {
+            let assembly = arm64::compile_arm64(&source.check()?);
+            ("s", assembly.map_err(|errors| source.fail(errors))?)
         }
-        // a confirmation line -- not an error, so it goes to stdout.
-        println!("wrote {}", out_path.display());
-        return ExitCode::SUCCESS;
+    };
+    let path = output.unwrap_or_else(|| file.with_extension(extension));
+    if let Err(e) = std::fs::write(&path, text) {
+        eprintln!("error: cannot write '{}': {e}", path.display());
+        return Err(Failed);
     }
-
-    let src = match std::fs::read_to_string(file) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("error: cannot read '{}': {e}", file.display());
-            return ExitCode::from(1);
-        }
-    };
-
-    let compiled = match pipeline::compile_source(&src) {
-        Ok(c) => c,
-        Err(errors) => {
-            eprint!("{}", render_errors(&errors, &src));
-            return ExitCode::from(1);
-        }
-    };
-
-    // the artifact path: the -o override, else the source path with a .qbc
-    // extension. the artifact is the optimized bytecode disassembly listing.
-    let out_path = match output {
-        Some(p) => p,
-        None => file.with_extension("qbc"),
-    };
-    let listing = compiled.program.disassemble();
-    if let Err(e) = std::fs::write(&out_path, listing) {
-        eprintln!("error: cannot write '{}': {e}", out_path.display());
-        return ExitCode::from(1);
-    }
-    // a confirmation line -- not an error, so it goes to stdout.
-    println!("wrote {}", out_path.display());
-    ExitCode::SUCCESS
+    println!("wrote {}", path.display());
+    Ok(())
 }
