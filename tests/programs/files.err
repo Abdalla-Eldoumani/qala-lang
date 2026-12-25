@@ -1,0 +1,30 @@
+warning: `f` shadows a binding from an outer scope
+  --> files.qala:17:9
+   |
+17 |           let f = open("files.txt")
+   |           ^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: the prior binding is at line 14:5
+
+warning: unused variable `left_open`
+  --> files.qala:28:5
+   |
+28 |       let left_open = open("files.txt")
+   |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+
+warning: resource `left_open` is acquired without a matching `defer close`
+  --> files.qala:28:5
+   |
+28 |       let left_open = open("files.txt")
+   |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+
+warning: resource `closed` is acquired without a matching `defer close`
+  --> files.qala:29:5
+   |
+29 |       let closed = open("files.txt")
+   |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+
+warning: file handle for files.txt dropped without close
