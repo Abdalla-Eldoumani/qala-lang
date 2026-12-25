@@ -1,0 +1,8 @@
+// the smallest number divided by -1 is one more than the biggest.
+fn over(a: i64, b: i64) -> i64 is pure { a / b }
+
+fn main() {
+    let most = 9223372036854775807
+    println("{over(-most, -1)} {over(-most - 1, 1)}")
+    println("{over(-most - 1, -1)}")
+}
