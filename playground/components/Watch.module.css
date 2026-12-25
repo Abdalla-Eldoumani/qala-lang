@@ -1,0 +1,148 @@
+.watch {
+  display: grid;
+  gap: 16px;
+}
+
+.head h2 {
+  margin-bottom: 8px;
+}
+
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.controls p {
+  margin-left: 10px;
+}
+
+.machine {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 1fr);
+  gap: 48px;
+}
+
+.listing {
+  position: relative;
+  height: 400px;
+  overflow: auto;
+  padding: 6px 0;
+  border-radius: 4px;
+  background: var(--sheet);
+  font: 400 17px/28px var(--code);
+}
+
+.listing table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.listing caption {
+  padding: 10px 20px 4px;
+  font-weight: 700;
+  text-align: left;
+}
+
+.listing td {
+  padding: 0;
+  white-space: nowrap;
+}
+
+.listing td:first-child {
+  width: 62px;
+  padding-right: 18px;
+  color: var(--quiet);
+  text-align: right;
+}
+
+.listing td:nth-child(2) {
+  width: 12em;
+}
+
+.listing tr[data-now] {
+  background: var(--band);
+  color: #fff;
+}
+
+.listing tr[data-now] td {
+  color: #fff;
+}
+
+.machine h3 {
+  margin: 0 0 8px;
+  font: 700 19px/1.3 var(--text);
+}
+
+.machine pre,
+.stack,
+.names {
+  margin: 0 0 22px;
+  padding: 0;
+  font: 400 18px/1.4 var(--code);
+  overflow-x: auto;
+}
+
+.stack {
+  list-style: none;
+}
+
+.stack li {
+  padding: 7px 14px;
+  border: 1.5px solid var(--ink);
+  border-bottom-width: 0;
+  background: var(--sheet);
+  overflow-wrap: anywhere;
+}
+
+.stack li:first-child {
+  border-radius: 4px 4px 0 0;
+}
+
+.stack li:last-child {
+  border-bottom-width: 4px;
+}
+
+.stack small {
+  color: var(--quiet);
+  font-size: 15px;
+}
+
+.names > div {
+  display: flex;
+  gap: 1ch;
+}
+
+.names dt::after {
+  content: ' =';
+}
+
+.names dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.none {
+  margin-bottom: 22px;
+  color: var(--quiet);
+}
+
+@media (max-width: 1000px) {
+  .machine {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 24px;
+  }
+
+  .listing {
+    grid-column: 1 / -1;
+    height: 320px;
+  }
+}
+
+@media (max-width: 560px) {
+  .machine {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 14px;
+  }
+}
