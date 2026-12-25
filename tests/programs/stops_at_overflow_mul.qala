@@ -1,0 +1,6 @@
+fn times(a: i64, b: i64) -> i64 is pure { a * b }
+
+fn main() {
+    println("{times(3037000499, 3037000499)} {times(-4611686018427387904, 2)}")
+    println("{times(3037000500, 3037000500)}")
+}
