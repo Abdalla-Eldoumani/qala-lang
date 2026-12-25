@@ -1,0 +1,14 @@
+interface Shape {
+    fn area(self) -> i64
+    fn name(self) -> str
+}
+
+struct Line { length: i64 }
+fn Line.area(self) -> str is pure { "none" }
+
+fn show(shape: Shape) { println(shape.name()) }
+
+fn main() {
+    show(Line { length: 3 })
+    let shape: Shape = 5
+}
