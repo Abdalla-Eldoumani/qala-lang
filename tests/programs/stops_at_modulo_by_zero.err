@@ -1,0 +1,7 @@
+error: modulo by zero
+  --> stops_at_modulo_by_zero.qala:1:1
+   |
+1  |   fn rest(a: i64, b: i64) -> i64 is pure { a % b }
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+
