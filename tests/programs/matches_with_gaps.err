@@ -1,0 +1,62 @@
+error: non-exhaustive match on enum `Light`: missing variants: Yellow
+  --> matches_with_gaps.qala:4:41
+   |
+4  |   fn missing_a_variant(l: Light) -> str { match l { Red => "stop", Green => "go" } }
+   |                                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: add an arm for: Yellow
+
+error: non-exhaustive match on enum `Light`: missing variants: Green, Red, Yellow
+  --> matches_with_gaps.qala:5:42
+   |
+5  |   fn a_guard_can_say_no(l: Light) -> str { match l { x if false => "never" } }
+   |                                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: add an arm for: Green, Red, Yellow
+
+error: non-exhaustive match on `i64`: add an arm for `_`
+  --> matches_with_gaps.qala:6:38
+   |
+6  |   fn missing_a_number(n: i64) -> str { match n { 1 => "one", 2 => "two" } }
+   |                                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+
+error: non-exhaustive match on enum `Option<i64>`: missing variants: None
+  --> matches_with_gaps.qala:7:42
+   |
+7  |   fn missing_none(o: Option<i64>) -> i64 { match o { Some(n) => n } }
+   |                                            ^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: add an arm for: None
+
+error: non-exhaustive match on `bool`: add an arm for `false`
+  --> matches_with_gaps.qala:8:37
+   |
+8  |   fn missing_a_bool(b: bool) -> i64 { match b { true => 1 } }
+   |                                       ^^^^^^^^^^^^^^^^^^^^^
+   |
+
+error: non-exhaustive match on enum `Pair`: missing variants: Both(Green, false), Both(Yellow, false)
+  --> matches_with_gaps.qala:10:5
+   |
+10 |       match p {
+   |       ^^^^^^^^^
+   |
+   = note: spans multiple lines
+   = note: add an arm for: Both(Green, false), Both(Yellow, false)
+
+error: non-exhaustive match on enum `Light`: missing variants: Green
+  --> matches_with_gaps.qala:16:34
+   |
+16 |   fn misspelled(l: Light) -> str { match l { Red => "stop", Gren => "go", Yellow => "slow" } }
+   |                                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: add an arm for: Green
+
+error: variant `Gren` is not part of enum `Light`
+  --> matches_with_gaps.qala:16:59
+   |
+16 |   fn misspelled(l: Light) -> str { match l { Red => "stop", Gren => "go", Yellow => "slow" } }
+   |                                                             ^^^^
+   |
+
