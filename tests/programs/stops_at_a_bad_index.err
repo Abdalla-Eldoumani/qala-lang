@@ -1,0 +1,7 @@
+error: array index 3 out of bounds for length 3
+  --> stops_at_a_bad_index.qala:3:5
+   |
+3  |       for i in 0..4 { println("{xs[i]}") }
+   |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+
