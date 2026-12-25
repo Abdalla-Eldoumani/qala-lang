@@ -5,7 +5,10 @@
 [![crates.io: qala-compiler](https://img.shields.io/crates/v/qala-compiler?label=qala-compiler)](https://crates.io/crates/qala-compiler)
 
 A small, statically typed programming language. A function says whether it is
-pure or does I/O, and the compiler checks that it's true.
+pure or does I/O, and the compiler checks that it's true. You can
+[try it in your browser](https://qala-lang.vercel.app).
+
+![A program in the Qala playground. total says it's pure, and a red line runs from it through tax and note down to the println that makes it untrue.](docs/playground.png)
 
 Qala (قال) is Arabic for "he said", and the compiler holds you to what you say.
 If a function is marked `is pure`, it can't print or call anything that does. If
@@ -18,8 +21,7 @@ learn monads or the borrow checker to get there. Qala has neither. You write
 you opened.
 
 It has its own lexer, parser, type checker and virtual machine, all written in
-Rust, and it can also compile to ARM64 assembly. You can try it in your browser
-at [qala-lang.vercel.app](https://qala-lang.vercel.app).
+Rust, and it can also compile to ARM64 assembly.
 
 ## a taste of Qala
 
@@ -88,14 +90,14 @@ place a function value can go.
 ## install
 
 ```bash
-cargo install qala-cli
+cargo install --git https://github.com/Abdalla-Eldoumani/qala-lang qala-cli
 qala --help
 ```
 
-Or download a prebuilt `qala` binary for Linux, macOS, or Windows from the
-[releases page](https://github.com/Abdalla-Eldoumani/qala-lang/releases/latest).
-Extract the archive and add the directory to your `PATH`, or invoke `qala`
-by its full path.
+That builds this version. crates.io and the
+[releases page](https://github.com/Abdalla-Eldoumani/qala-lang/releases/latest)
+have 0.1.1, which is older and misses holes in the purity check that are closed
+here. The release has a ready-made `qala` for Linux, macOS and Windows.
 
 `qala` is a command-line tool, not a desktop application. Run it from a
 terminal:
