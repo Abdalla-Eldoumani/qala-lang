@@ -1,0 +1,19 @@
+fn allowed(admin: bool, banned: bool) -> bool is pure {
+    if admin && !banned { return true }
+    return false
+}
+
+fn either(a: bool, b: bool) -> str is pure {
+    if a || !(b) { return "yes" }
+    return "no"
+}
+
+fn is_even(n: i64) -> bool is pure { return n % 2 == 0 }
+
+fn main() is io {
+    println("{allowed(true, false)} {allowed(true, true)} {allowed(false, false)} {allowed(false, true)}")
+    println("{either(true, true)} {either(true, false)} {either(false, true)} {either(false, false)}")
+    for n in 0..5 {
+        if n > 2 && !is_even(n) { println("{n} is odd and more than 2") }
+    }
+}
