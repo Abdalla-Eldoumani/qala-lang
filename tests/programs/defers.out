@@ -1,0 +1,17 @@
+returning early
+closing inner
+closing outer
+going on
+closing outer
+open 1
+work 1
+close 1
+open 2
+close 2
+Result::Ok(2) Result::Err(too big)
+in 0
+end of 0
+end of 1
+end of 2
+first b
+last a
