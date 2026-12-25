@@ -1,650 +1,503 @@
-//! the type and effect checker: [`check_program`] turns the parser's untyped
-//! AST + the source text into a typed AST plus a vector of errors and a vector
-//! of warnings. it does NOT abort on the first error -- it accumulates and
-//! recovers locally via [`QalaType::Unknown`] poison-propagation, so a user's
-//! typo doesn't cascade to twenty errors.
+//! the type checker. [`check`] gives every expression a type, reports what
+//! doesn't fit, and hands the code generators a tree where every name has been
+//! looked up.
 //!
-//! two top-level passes plus a third effect-fixed-point pass:
-//! - pass 1 walks every top-level item building a [`SymbolTable`] (structs,
-//!   enums, interfaces, free fns, methods).
-//! - pass 2 walks every function body checking expressions and producing typed
-//!   nodes.
-//! - pass 3 iterates the call graph until every function's inferred
-//!   [`EffectSet`] stabilises (proven to converge in <= 3 monotonic-ascent
-//!   rounds on a 4-level lattice), then validates annotated functions against
-//!   their annotation.
+//! it goes over a program twice: once for the names of types and functions, so
+//! they can be used above the line that declares them, and once for the bodies.
+//! after a mistake it carries on with [`QalaType::Unknown`], which fits
+//! everywhere, so one typo doesn't turn into twenty errors.
 //!
-//! determinism: errors and warnings are sorted by `(span.start, span.len)`
-//! before returning; user-visible lists (missing variants, missing methods)
-//! are sorted alphabetically via [`BTreeSet`]; the stdlib signatures table
-//! is a [`Vec`], not a [`HashMap`], so iteration is source-order. no panics on
-//! a malformed but well-formed-by-the-parser AST -- this discipline is
-//! load-bearing for the WASM build, where the typechecker runs in WASM.
+//! while it reads a body it also writes down every call and what the call can
+//! do. `effects.rs` works out the rest from that list.
 
-use crate::ast;
-use crate::effects::EffectSet;
+use crate::ast::{self, BinOp, Expr, Pattern, Stmt, UnaryOp};
+use crate::effects::{Body, Call, EffectSet, Effects, Flow, FnKey, Latent};
 use crate::errors::QalaError;
-#[allow(unused_imports)] // used by the depth-cap check in infer_expr.
 use crate::parser::MAX_DEPTH;
 use crate::span::{LineIndex, Span};
-use crate::typed_ast;
+use crate::stdlib::{self, Builtin};
+use crate::typed_ast::*;
 use crate::types::{QalaType, Symbol};
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-// ---- public surface --------------------------------------------------------
-
-/// one warning produced by the type checker.
-///
-/// derives `Debug, Clone, PartialEq`. categories are the locked snake_case
-/// identifiers also accepted by the `// qala: allow(...)` directive scanner:
-/// `unused_var`, `unreachable_code`, `unmatched_defer`, `shadowed_var`,
-/// `redundant_annotation`, `overlapping_guards`. errors are never silenced;
-/// warnings are silenceable by the directive table built once in
-/// [`scan_allow_directives`].
+/// something worth knowing that doesn't stop the program from compiling.
 #[derive(Debug, Clone, PartialEq)]
 pub struct QalaWarning {
-    /// one of the locked snake_case category strings.
+    /// `unused_var`, `unreachable_code`, `unmatched_defer`, `shadowed_var`,
+    /// `redundant_annotation` or `overlapping_guards`. a line that says
+    /// `// qala: allow(unused_var)` turns it off for the line below.
     pub category: String,
-    /// the human-readable one-line message.
     pub message: String,
-    /// the source span the warning points at.
     pub span: Span,
-    /// optional extra information, like a `shadowed_var`'s prior-binding
-    /// location ("the prior binding is at line {l}:{c}").
     pub note: Option<String>,
 }
 
-// ---- entry point -----------------------------------------------------------
+/// everything the checker found out about a program.
+pub struct Checked {
+    pub typed: TypedAst,
+    pub errors: Vec<QalaError>,
+    pub warnings: Vec<QalaWarning>,
+    pub effects: Effects,
+}
 
-/// check a parsed program against the type and effect rules, producing a
-/// fully-typed AST plus accumulated errors and warnings.
-///
-/// the typechecker does NOT fail-fast: it recovers locally via
-/// [`QalaType::Unknown`] poison-propagation and keeps going so a typo at the
-/// top of a function does not cascade to a wall of follow-on errors. errors
-/// and warnings are sorted by `(span.start, span.len)` before returning so
-/// downstream renderers can rely on byte-deterministic order.
-pub fn check_program(
-    ast: &ast::Ast,
-    src: &str,
-) -> (typed_ast::TypedAst, Vec<QalaError>, Vec<QalaWarning>) {
+pub fn check(ast: &ast::Ast, src: &str) -> Checked {
     let mut c = Checker::new(src);
-    // scan `// qala: allow(...)` directives once over the source text; the
-    // resulting map is consulted by every `emit_warning` call.
-    c.allow = scan_allow_directives(src);
-    // pass 1a: pre-register every top-level type name so forward and mutual
-    // references (`struct A { x: B } struct B { y: A }`) resolve correctly
-    // when pass 1b walks field-type expressions. without this stage,
-    // resolve_type_expr would emit a spurious `UnknownType` for the
-    // forward-referenced name.
-    c.preregister_type_names(ast);
-    // pass 1b: collect every top-level declaration into the symbol table.
+    c.declare_types(ast);
     for item in ast {
-        c.collect_item(item);
+        c.collect_type(item);
     }
-    // detect any recursive-struct cycles before pass 2 runs.
+    for item in ast {
+        if let ast::Item::Fn(d) = item {
+            c.collect_fn(d);
+        }
+    }
     c.detect_recursive_structs();
-    // pass 2: build a TypedAst by translating each item; check_item walks
-    // bodies and types expressions.
-    let typed: typed_ast::TypedAst = ast.iter().map(|item| c.check_item(item)).collect();
-    // pass 3: the effect fixed-point.
-    c.resolve_function_effects();
-    // deterministic sort by (span.start, span.len).
+    let mut typed: TypedAst = ast.iter().map(|item| c.check_item(item)).collect();
+
+    let effects = Effects::work_out(std::mem::take(&mut c.bodies));
+    c.errors.extend(effects.broken_promises());
+    c.errors.extend(effects.misplaced(&c.flows));
+    c.errors.extend(effects.impure(&c.at_compile_time));
+    for item in &mut typed {
+        if let TypedItem::Fn(f) = item {
+            f.effect = effects.does(&f.key());
+        }
+    }
     c.errors.sort_by_key(|e| (e.span().start, e.span().len));
     c.warnings.sort_by_key(|w| (w.span.start, w.span.len));
-    (typed, c.errors, c.warnings)
+    Checked {
+        typed,
+        errors: c.errors,
+        warnings: c.warnings,
+        effects,
+    }
 }
 
-// ---- symbol table ----------------------------------------------------------
-
-/// the top-level declarations the typechecker collected during pass 1.
-///
-/// declaration order is preserved separately in [`Checker::struct_decl_order`]
-/// for deterministic cycle reporting; iteration of these `HashMap`s is never
-/// user-visible.
-#[derive(Default)]
-struct SymbolTable {
-    /// every `struct Decl { ... }` keyed by name.
-    structs: HashMap<String, StructInfo>,
-    /// every `enum Decl { ... }` keyed by name. `BTreeMap` so iteration
-    /// order is deterministic (alphabetical) across all enum lookups.
-    enums: BTreeMap<String, EnumInfo>,
-    /// every `interface Decl { ... }` keyed by name.
-    interfaces: HashMap<String, InterfaceInfo>,
-    /// every `fn` or `fn Type.method` declaration keyed by [`FnKey`].
-    fns: HashMap<FnKey, FnInfo>,
+/// [`check`], for callers that only want the tree and the messages.
+pub fn check_program(ast: &ast::Ast, src: &str) -> (TypedAst, Vec<QalaError>, Vec<QalaWarning>) {
+    let checked = check(ast, src);
+    (checked.typed, checked.errors, checked.warnings)
 }
 
-/// a resolved struct declaration. fields are populated in pass 1 and
-/// consumed by the bidirectional checker plus the
-/// recursive-struct detector below.
-#[allow(dead_code)]
-struct StructInfo {
-    /// the fields in declaration order: name + resolved type.
-    fields: Vec<(String, QalaType)>,
-    /// the declaration's source span.
+// ---- what a program declares -----------------------------------------------
+
+struct TypeInfo {
     span: Span,
+    decl: TypeDecl,
 }
 
-/// a resolved enum declaration. fields are populated in pass 1 and consumed
-/// by the exhaustiveness checker.
-#[allow(dead_code)]
-struct EnumInfo {
-    /// the variants in declaration order: name + resolved field types.
-    variants: Vec<(String, Vec<QalaType>)>,
-    /// the declaration's source span.
-    span: Span,
+enum TypeDecl {
+    /// fields by name, in order.
+    Struct(Vec<(String, QalaType)>),
+    /// variants by name, with what each one holds.
+    Enum(Vec<(String, Vec<QalaType>)>),
+    Interface(Vec<Method>),
 }
 
-/// a resolved interface declaration. fields are populated in pass 1 and
-/// consumed by the structural-satisfaction checker.
-#[allow(dead_code)]
-struct InterfaceInfo {
-    /// the required method signatures in declaration order.
-    methods: Vec<MethodSigInfo>,
-    /// the declaration's source span.
-    span: Span,
-}
-
-/// a resolved interface-method signature. fields are populated in pass 1
-/// and consumed by the structural-satisfaction checker.
-#[allow(dead_code)]
-struct MethodSigInfo {
-    /// the method name.
+/// a method an interface asks for.
+struct Method {
     name: String,
-    /// the parameter types in declaration order (including `self` typed as
-    /// the receiver if present).
     params: Vec<QalaType>,
-    /// the return type.
-    ret_ty: QalaType,
-    /// the annotated effect, or `None` for unannotated.
-    effect: Option<EffectSet>,
-    /// the signature's source span.
-    span: Span,
+    returns: QalaType,
+    says: Option<EffectSet>,
 }
 
-/// the key under which a `fn` or `fn Type.method` is stored.
-///
-/// `(None, name)` is a free function; `(Some(T), name)` is the `fn T.method`
-/// form. derives `Eq + Hash` so it can be a `HashMap` key.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct FnKey {
-    /// `Some(T)` for `fn T.method`; `None` for a free function.
-    type_name: Option<String>,
-    /// the function or method name.
-    name: String,
-}
-
-/// a resolved function declaration. fields are populated in pass 1 and
-/// consumed by the bidirectional checker, the effect fixed-point, and the
-/// structural-satisfaction checker.
-#[allow(dead_code)]
-struct FnInfo {
-    /// the parameter list: name + resolved type + an unevaluated default if
-    /// the parser captured one (the typechecker does not yet evaluate
-    /// defaults; codegen does).
-    params: Vec<(String, QalaType, Option<ast::Expr>)>,
-    /// the return type. `void` is the resolved-form of an omitted `-> T`.
-    ret_ty: QalaType,
-    /// the annotated effect, or `None` for unannotated.
-    annotated_effect: Option<EffectSet>,
-    /// the inferred effect set, filled in by pass 3
-    /// ([`Checker::resolve_function_effects`]).
-    inferred_effect: Option<EffectSet>,
-    /// the declaration's source span.
-    span: Span,
-    /// true for `fn T.method` declarations.
-    is_method: bool,
-}
-
-// ---- local-scope info ------------------------------------------------------
-
-/// metadata for one local binding (a `let` or function parameter) currently
-/// in scope.
-#[allow(dead_code)]
-struct LocalInfo {
-    /// the resolved type of this binding.
-    ty: QalaType,
-    /// the binding's source span (the `name` token).
-    span: Span,
-    /// whether the binding was declared `let mut`.
-    is_mut: bool,
-    /// whether the binding has been read at least once. used
-    /// to fire the `unused_var` warning.
-    used: bool,
-    /// whether this is a function parameter (exempt from `unused_var` per
-    /// open question 4).
-    is_param: bool,
-}
-
-// ---- function context ------------------------------------------------------
-
-/// per-function state the typechecker maintains during pass 2.
-#[allow(dead_code)]
-struct FnCtx {
-    /// the function name.
-    name: String,
-    /// `Some(T)` for `fn T.method`; `None` for a free function.
-    type_name: Option<String>,
-    /// the resolved return type.
-    ret_ty: QalaType,
-    /// the annotated effect, or `None` for unannotated.
-    annotated_effect: Option<EffectSet>,
-    /// the intrinsic effect set of the body (the union of every non-call
-    /// statement's intrinsic effect). pass 3 unions this with the inferred
-    /// effects of every called function.
-    body_intrinsic: EffectSet,
-    /// the keys of every function called from this body. pass 3 walks these
-    /// during the fixed-point iteration.
-    called_fns: Vec<FnKey>,
-    /// every call site of this function that may need an effect-violation
-    /// check after pass 3 settles. populated when the caller has an
-    /// annotated effect.
-    callsites_to_check: Vec<EffectViolationCandidate>,
-}
-
-/// a recorded call site that may produce an [`QalaError::EffectViolation`]
-/// after pass 3 resolves every function's inferred effect.
-#[allow(dead_code)]
+/// a function's signature. `self` isn't one of the parameters.
 #[derive(Clone)]
-struct EffectViolationCandidate {
-    /// the caller's [`FnKey`].
-    caller_key: FnKey,
-    /// the callee's [`FnKey`].
-    callee_key: FnKey,
-    /// the source span of the call expression.
-    call_span: Span,
+struct Signature {
+    takes_self: bool,
+    params: Vec<Param>,
+    returns: QalaType,
+    says: Option<EffectSet>,
+    span: Span,
 }
 
-// ---- checker state ---------------------------------------------------------
+#[derive(Clone)]
+struct Param {
+    ty: QalaType,
+    /// the literal to use when a call leaves the argument out.
+    default: Option<Expr>,
+}
 
-/// the type checker's working state. one is constructed per
-/// [`check_program`] call.
-#[allow(dead_code)]
+struct Local {
+    ty: QalaType,
+    span: Span,
+    used: bool,
+    /// parameters, loop variables and names in patterns are allowed to go
+    /// unused. a `let` isn't.
+    may_be_unused: bool,
+}
+
+/// where the expression being checked runs. `return`, `?`, `break` and
+/// `continue` only make sense in an ordinary body.
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    Body,
+    Defer,
+    Comptime,
+}
+
 struct Checker<'src> {
-    /// the source text, kept by reference for the directive scanner and the
-    /// line-index lookup. the typechecker never copies it.
     src: &'src str,
-    /// the line-start table for converting byte offsets to line / column.
-    line_index: LineIndex,
-    /// the top-level declarations collected in pass 1.
-    symbols: SymbolTable,
-    /// struct names in declaration order, for deterministic SCC traversal.
-    /// also doubles as the duplicate-detection set for structs (the symbols
-    /// map is pre-populated with placeholders by `preregister_type_names`).
-    struct_decl_order: Vec<String>,
-    /// enum names that `collect_enum` has already processed; the symbols map
-    /// is pre-populated with placeholders, so a contains-check there cannot
-    /// distinguish first-vs-duplicate.
-    collected_enum_names: Vec<String>,
-    /// interface names that `collect_interface` has already processed.
-    collected_interface_names: Vec<String>,
-    /// the accumulated errors. sorted by `(span.start, span.len)` before
-    /// returning.
+    lines: LineIndex,
+    types: BTreeMap<String, TypeInfo>,
+    fns: HashMap<FnKey, Signature>,
     errors: Vec<QalaError>,
-    /// the accumulated warnings. sorted by `(span.start, span.len)` before
-    /// returning.
     warnings: Vec<QalaWarning>,
-    /// the `// qala: allow(...)` directive table built once at the start of
-    /// [`check_program`]. used to silence warnings per-line.
+    /// the warnings each line asked not to hear about.
     allow: HashMap<usize, BTreeSet<String>>,
-    /// the active lexical scopes. each scope is a name -> local-info map;
-    /// the topmost is the innermost.
-    scopes: Vec<HashMap<String, LocalInfo>>,
-    /// the active function context, or `None` outside a function body.
-    fn_ctx: Option<FnCtx>,
-    /// recursive-depth counter for [`Checker::infer_expr`]. mirrors the
-    /// parser's [`MAX_DEPTH`] guard.
+
+    /// the names in scope, innermost last.
+    scopes: Vec<HashMap<String, Local>>,
+    /// the locals around a `comptime`, which don't exist yet when it runs.
+    out_of_reach: Vec<HashMap<String, Local>>,
+    place: Place,
+    /// what the function being checked returns.
+    returns: QalaType,
+    /// one entry per loop around the current line: whether a `break` leaves it.
+    loops: Vec<bool>,
     depth: u32,
-    /// per-function record (intrinsic body effect, called fns, candidate
-    /// call sites). populated during pass 2's `check_fn_decl`; consumed by
-    /// pass 3's `resolve_function_effects`.
-    body_records: HashMap<FnKey, BodyEffectRecord>,
+    /// set when the type an expression is wanted as decided something about it,
+    /// like what a `None` would hold. such an annotation isn't redundant.
+    guided: bool,
+
+    /// the calls of the function being checked, and of every function so far.
+    calls: Vec<Call>,
+    bodies: Vec<Body>,
+    flows: Vec<Flow>,
+    at_compile_time: Vec<Call>,
+}
+
+/// what goes along when a value moves from one type to another: the function
+/// values inside it, with what the new place allows them to do.
+#[derive(Default)]
+struct Moves {
+    values: Vec<Move>,
+    /// the interface that isn't met, when that is why the move fails.
+    unmet: Option<Unmet>,
+    /// type and interface pairs being looked at. two interfaces can mention
+    /// each other, so a pair counts as met while it is being checked.
+    assumed: Vec<(String, String)>,
+}
+
+struct Move {
+    /// the method an interface needs. `None` for a value.
+    name: Option<String>,
+    from: Latent,
+    into: Latent,
+    place: String,
+    /// see [`Flow::is_argument`].
+    is_argument: bool,
+}
+
+struct Unmet {
+    ty: String,
+    interface: String,
+    missing: Vec<String>,
+    mismatched: Vec<(String, String, String)>,
 }
 
 impl<'src> Checker<'src> {
-    /// construct a fresh checker for the given source text.
     fn new(src: &'src str) -> Self {
         Checker {
             src,
-            line_index: LineIndex::new(src),
-            symbols: SymbolTable::default(),
-            struct_decl_order: Vec::new(),
-            collected_enum_names: Vec::new(),
-            collected_interface_names: Vec::new(),
+            lines: LineIndex::new(src),
+            types: BTreeMap::new(),
+            fns: HashMap::new(),
             errors: Vec::new(),
             warnings: Vec::new(),
-            // check_program replaces this with the scan_allow_directives output.
-            allow: HashMap::new(),
+            allow: scan_allow_directives(src),
             scopes: Vec::new(),
-            fn_ctx: None,
+            out_of_reach: Vec::new(),
+            place: Place::Body,
+            returns: QalaType::Void,
+            loops: Vec::new(),
             depth: 0,
-            body_records: HashMap::new(),
+            guided: false,
+            calls: Vec::new(),
+            bodies: Vec::new(),
+            flows: Vec::new(),
+            at_compile_time: Vec::new(),
         }
     }
-}
 
-// ---- pass 1: declaration collection ----------------------------------------
+    fn type_error(&mut self, span: Span, message: impl Into<String>) {
+        self.errors.push(QalaError::Type {
+            span,
+            message: message.into(),
+        });
+    }
 
-impl<'src> Checker<'src> {
-    /// register every top-level type name (struct / enum / interface) with
-    /// an empty placeholder entry so forward and mutual references in field
-    /// type positions resolve without emitting a spurious `UnknownType`.
-    ///
-    /// the placeholder is replaced by the real info in `collect_*`. duplicate
-    /// names are NOT diagnosed here; `collect_*` does that against the
-    /// already-populated map.
-    fn preregister_type_names(&mut self, ast: &ast::Ast) {
+    /// `expected i64, found str`, unless what was found is already an error.
+    fn mismatch(&mut self, span: Span, expected: impl Into<String>, found: &QalaType) {
+        if *found != QalaType::Unknown {
+            self.errors.push(QalaError::TypeMismatch {
+                span,
+                expected: expected.into(),
+                found: found.display(),
+            });
+        }
+    }
+
+    fn warn(&mut self, category: &str, message: String, span: Span, note: Option<String>) {
+        let line = self.lines.location(self.src, span.start as usize).0;
+        if self
+            .allow
+            .get(&line)
+            .is_some_and(|off| off.contains(category))
+        {
+            return;
+        }
+        self.warnings.push(QalaWarning {
+            category: category.to_string(),
+            message,
+            span,
+            note,
+        });
+    }
+
+    // ---- first pass: names -------------------------------------------------
+
+    /// put every type's name down before looking at any field, so types can
+    /// mention each other in any order.
+    fn declare_types(&mut self, ast: &ast::Ast) {
         for item in ast {
-            match item {
-                ast::Item::Struct(d) => {
-                    self.symbols
-                        .structs
-                        .entry(d.name.clone())
-                        .or_insert(StructInfo {
-                            fields: Vec::new(),
-                            span: d.span,
-                        });
-                }
-                ast::Item::Enum(d) => {
-                    self.symbols
-                        .enums
-                        .entry(d.name.clone())
-                        .or_insert(EnumInfo {
-                            variants: Vec::new(),
-                            span: d.span,
-                        });
-                }
-                ast::Item::Interface(d) => {
-                    self.symbols
-                        .interfaces
-                        .entry(d.name.clone())
-                        .or_insert(InterfaceInfo {
-                            methods: Vec::new(),
-                            span: d.span,
-                        });
-                }
-                ast::Item::Fn(_) => {}
-            }
-        }
-    }
-
-    /// dispatch on an item kind and call the matching collector.
-    fn collect_item(&mut self, item: &ast::Item) {
-        match item {
-            ast::Item::Fn(d) => self.collect_fn(d),
-            ast::Item::Struct(d) => self.collect_struct(d),
-            ast::Item::Enum(d) => self.collect_enum(d),
-            ast::Item::Interface(d) => self.collect_interface(d),
-        }
-    }
-
-    /// collect a struct declaration into the symbol table.
-    ///
-    /// resolves each field's `TypeExpr` to a [`QalaType`]; emits an
-    /// `UnknownType` per unresolvable field type so pass 2 can keep going
-    /// with `Unknown` in the unresolved slot. emits a generic `Type` error
-    /// on a duplicate struct name (the first declaration wins, so the
-    /// placeholder kept the first decl's span and the second triggers the
-    /// duplicate-check below). detection uses `struct_decl_order` because
-    /// `preregister_type_names` already populated the symbols map with
-    /// placeholders.
-    fn collect_struct(&mut self, decl: &ast::StructDecl) {
-        if self.struct_decl_order.contains(&decl.name) {
-            self.errors.push(QalaError::Type {
-                span: decl.span,
-                message: format!("duplicate struct definition `{}`", decl.name),
-            });
-            return;
-        }
-        let mut fields: Vec<(String, QalaType)> = Vec::with_capacity(decl.fields.len());
-        for f in &decl.fields {
-            let ty = self.resolve_type_expr(&f.ty);
-            fields.push((f.name.clone(), ty));
-        }
-        self.symbols.structs.insert(
-            decl.name.clone(),
-            StructInfo {
-                fields,
-                span: decl.span,
-            },
-        );
-        self.struct_decl_order.push(decl.name.clone());
-    }
-
-    /// collect an enum declaration into the symbol table.
-    fn collect_enum(&mut self, decl: &ast::EnumDecl) {
-        if self.collected_enum_names.contains(&decl.name) {
-            self.errors.push(QalaError::Type {
-                span: decl.span,
-                message: format!("duplicate enum definition `{}`", decl.name),
-            });
-            return;
-        }
-        self.collected_enum_names.push(decl.name.clone());
-        let mut variants: Vec<(String, Vec<QalaType>)> = Vec::with_capacity(decl.variants.len());
-        for v in &decl.variants {
-            let fields: Vec<QalaType> =
-                v.fields.iter().map(|t| self.resolve_type_expr(t)).collect();
-            variants.push((v.name.clone(), fields));
-        }
-        self.symbols.enums.insert(
-            decl.name.clone(),
-            EnumInfo {
-                variants,
-                span: decl.span,
-            },
-        );
-    }
-
-    /// collect an interface declaration into the symbol table.
-    fn collect_interface(&mut self, decl: &ast::InterfaceDecl) {
-        if self.collected_interface_names.contains(&decl.name) {
-            self.errors.push(QalaError::Type {
-                span: decl.span,
-                message: format!("duplicate interface definition `{}`", decl.name),
-            });
-            return;
-        }
-        self.collected_interface_names.push(decl.name.clone());
-        let methods: Vec<MethodSigInfo> = decl
-            .methods
-            .iter()
-            .map(|m| {
-                // a method signature's params include `self` if present; we
-                // resolve self to the receiver -- but at the interface
-                // declaration site we don't yet know the receiver type, so
-                // we treat `self` as `QalaType::Unknown` here. structural
-                // satisfaction ignores the self slot when matching
-                // against an impl's `fn Type.method`.
-                let params: Vec<QalaType> = m
-                    .params
-                    .iter()
-                    .map(|p| {
-                        if p.is_self {
-                            QalaType::Unknown
-                        } else if let Some(ty) = &p.ty {
-                            self.resolve_type_expr(ty)
-                        } else {
-                            QalaType::Unknown
-                        }
-                    })
-                    .collect();
-                let ret_ty = m
-                    .ret_ty
-                    .as_ref()
-                    .map(|t| self.resolve_type_expr(t))
-                    .unwrap_or(QalaType::Void);
-                let effect = m.effect.as_ref().map(effect_set_from_ast);
-                MethodSigInfo {
-                    name: m.name.clone(),
-                    params,
-                    ret_ty,
-                    effect,
-                    span: m.span,
-                }
-            })
-            .collect();
-        self.symbols.interfaces.insert(
-            decl.name.clone(),
-            InterfaceInfo {
-                methods,
-                span: decl.span,
-            },
-        );
-    }
-
-    /// collect a function (free function or `fn T.method`) into the symbol
-    /// table.
-    fn collect_fn(&mut self, decl: &ast::FnDecl) {
-        let key = FnKey {
-            type_name: decl.type_name.clone(),
-            name: decl.name.clone(),
-        };
-        if self.symbols.fns.contains_key(&key) {
-            // first declaration wins; second is the duplicate.
-            let label = match &decl.type_name {
-                Some(t) => format!("{}.{}", t, decl.name),
-                None => decl.name.clone(),
+            let (kind, name, span, decl) = match item {
+                ast::Item::Struct(d) => ("struct", &d.name, d.span, TypeDecl::Struct(Vec::new())),
+                ast::Item::Enum(d) => ("enum", &d.name, d.span, TypeDecl::Enum(Vec::new())),
+                ast::Item::Interface(d) => (
+                    "interface",
+                    &d.name,
+                    d.span,
+                    TypeDecl::Interface(Vec::new()),
+                ),
+                ast::Item::Fn(_) => continue,
             };
-            self.errors.push(QalaError::Type {
-                span: decl.span,
-                message: format!("duplicate function definition `{label}`"),
-            });
-            return;
-        }
-        let mut params: Vec<(String, QalaType, Option<ast::Expr>)> =
-            Vec::with_capacity(decl.params.len());
-        for p in &decl.params {
-            let ty = if p.is_self {
-                // self's type is the receiver type, when present.
-                match &decl.type_name {
-                    Some(t) => QalaType::Named(Symbol(t.clone())),
-                    None => QalaType::Unknown,
-                }
-            } else if let Some(t) = &p.ty {
-                self.resolve_type_expr(t)
+            if matches!(name.as_str(), "Option" | "Result" | "FileHandle") {
+                self.type_error(
+                    span,
+                    format!("`{name}` is a built-in type, so the {kind} needs another name"),
+                );
+            } else if self.types.contains_key(name) {
+                self.type_error(span, format!("duplicate {kind} definition `{name}`"));
             } else {
-                // a non-self param without a type is malformed; the parser
-                // should reject this, but recovery is `Unknown`.
-                QalaType::Unknown
+                self.types.insert(name.clone(), TypeInfo { span, decl });
+            }
+        }
+    }
+
+    /// fill in the fields, variants or methods of a declared type.
+    fn collect_type(&mut self, item: &ast::Item) {
+        let (name, span, decl) = match item {
+            ast::Item::Fn(_) => return,
+            ast::Item::Struct(d) => {
+                self.no_repeats("field", d.fields.iter().map(|f| (&f.name, f.span)));
+                let fields = d
+                    .fields
+                    .iter()
+                    .map(|f| (f.name.clone(), self.resolve_type(&f.ty)))
+                    .collect();
+                (&d.name, d.span, TypeDecl::Struct(fields))
+            }
+            ast::Item::Enum(d) => {
+                self.no_repeats("variant", d.variants.iter().map(|v| (&v.name, v.span)));
+                let mut variants = Vec::new();
+                for v in &d.variants {
+                    if is_builtin_variant(&v.name) {
+                        self.type_error(
+                            v.span,
+                            format!(
+                                "`{}` is a built-in variant, so this one needs another name",
+                                v.name
+                            ),
+                        );
+                    }
+                    if v.fields.len() > 255 {
+                        self.type_error(v.span, "a variant can hold at most 255 values");
+                    }
+                    let fields = v.fields.iter().map(|t| self.resolve_type(t)).collect();
+                    variants.push((v.name.clone(), fields));
+                }
+                (&d.name, d.span, TypeDecl::Enum(variants))
+            }
+            ast::Item::Interface(d) => {
+                self.no_repeats("method", d.methods.iter().map(|m| (&m.name, m.span)));
+                let mut methods = Vec::new();
+                for m in &d.methods {
+                    if !m.params.first().is_some_and(|p| p.is_self) {
+                        self.type_error(
+                            m.span,
+                            format!("`{}` needs `self` as its first parameter", m.name),
+                        );
+                    }
+                    methods.push(Method {
+                        name: m.name.clone(),
+                        params: m
+                            .params
+                            .iter()
+                            .filter_map(|p| p.ty.as_ref())
+                            .map(|t| self.resolve_type(t))
+                            .collect(),
+                        returns: self.resolve_return(&m.ret_ty),
+                        says: m.effect,
+                    });
+                }
+                (&d.name, d.span, TypeDecl::Interface(methods))
+            }
+        };
+        // the first definition of a name is the one that counts.
+        if let Some(info) = self.types.get_mut(name)
+            && info.span == span
+        {
+            info.decl = decl;
+        }
+    }
+
+    fn no_repeats<'a>(&mut self, what: &str, names: impl Iterator<Item = (&'a String, Span)>) {
+        let mut seen = BTreeSet::new();
+        for (name, span) in names {
+            if !seen.insert(name) {
+                self.type_error(span, format!("duplicate {what} `{name}`"));
+            }
+        }
+    }
+
+    fn collect_fn(&mut self, d: &ast::FnDecl) {
+        match &d.type_name {
+            Some(ty) => match self.types.get(ty).map(|info| &info.decl) {
+                Some(TypeDecl::Struct(_) | TypeDecl::Enum(_)) => {}
+                Some(TypeDecl::Interface(_)) => self.type_error(
+                    d.span,
+                    format!("`{ty}` is an interface, and a method belongs to a struct or an enum"),
+                ),
+                None => self.errors.push(QalaError::UnknownType {
+                    span: d.span,
+                    name: ty.clone(),
+                }),
+            },
+            None if is_builtin_variant(&d.name) => self.type_error(
+                d.span,
+                format!(
+                    "`{}` is a built-in variant, so the function needs another name",
+                    d.name
+                ),
+            ),
+            None => {
+                if let Some(owner) = self.enums_with(&d.name).first() {
+                    let message = format!("`{}` is already a variant of `{owner}`", d.name);
+                    self.type_error(d.span, message);
+                }
+            }
+        }
+        let mut params: Vec<Param> = Vec::new();
+        for p in d.params.iter().filter(|p| !p.is_self) {
+            let ty = match &p.ty {
+                Some(ty) => self.resolve_type(ty),
+                None => QalaType::Unknown,
             };
-            params.push((p.name.clone(), ty, p.default.clone()));
+            match &p.default {
+                Some(value) if !is_literal(value) => {
+                    self.type_error(value.span(), "a default value has to be a literal");
+                }
+                None if params.last().is_some_and(|p| p.default.is_some()) => self.type_error(
+                    p.span,
+                    format!(
+                        "`{}` comes after a parameter with a default, so it needs one too",
+                        p.name
+                    ),
+                ),
+                _ => {}
+            }
+            params.push(Param {
+                ty,
+                default: p.default.clone(),
+            });
         }
-        let ret_ty = decl
-            .ret_ty
-            .as_ref()
-            .map(|t| self.resolve_type_expr(t))
-            .unwrap_or(QalaType::Void);
-        let annotated_effect = decl.effect.as_ref().map(effect_set_from_ast);
-        let is_method = decl.type_name.is_some();
-        self.symbols.fns.insert(
-            key,
-            FnInfo {
-                params,
-                ret_ty,
-                annotated_effect,
-                inferred_effect: None,
-                span: decl.span,
-                is_method,
-            },
-        );
+        if d.type_name.is_none() && d.name == "main" && !d.params.is_empty() {
+            self.type_error(d.span, "`main` can't take parameters");
+        }
+        let signature = Signature {
+            takes_self: d.params.first().is_some_and(|p| p.is_self),
+            params,
+            returns: self.resolve_return(&d.ret_ty),
+            says: d.effect,
+            span: d.span,
+        };
+        match self.fns.entry(key_of(d)) {
+            Entry::Occupied(known) => {
+                let message = format!("duplicate function definition `{}`", known.key());
+                self.type_error(d.span, message);
+            }
+            Entry::Vacant(free) => {
+                free.insert(signature);
+            }
+        }
     }
 
-    /// resolve a `TypeExpr` to a [`QalaType`], emitting `UnknownType` on a
-    /// name that does not match a primitive, a known struct / enum /
-    /// interface, the built-in `FileHandle`, or a known built-in generic.
-    fn resolve_type_expr(&mut self, ty: &ast::TypeExpr) -> QalaType {
+    fn resolve_return(&mut self, ty: &Option<ast::TypeExpr>) -> QalaType {
+        ty.as_ref().map_or(QalaType::Void, |t| self.resolve_type(t))
+    }
+
+    fn resolve_type(&mut self, ty: &ast::TypeExpr) -> QalaType {
+        use ast::TypeExpr;
         match ty {
-            ast::TypeExpr::Primitive { kind, .. } => QalaType::from_prim_type(kind),
-            ast::TypeExpr::Named { name, span } => {
-                // Result / Option without generic args is an explicit error
-                // -- the parser allows the bare name here, but the type
-                // system requires the arguments.
-                if name == "Result" {
-                    self.errors.push(QalaError::Type {
-                        span: *span,
-                        message: "Result requires two type arguments".to_string(),
-                    });
-                    return QalaType::Unknown;
-                }
-                if name == "Option" {
-                    self.errors.push(QalaError::Type {
-                        span: *span,
-                        message: "Option requires one type argument".to_string(),
-                    });
-                    return QalaType::Unknown;
-                }
-                if name == "FileHandle" {
-                    return QalaType::FileHandle;
-                }
-                if self.symbols.structs.contains_key(name)
-                    || self.symbols.enums.contains_key(name)
-                    || self.symbols.interfaces.contains_key(name)
-                {
-                    return QalaType::Named(Symbol(name.clone()));
-                }
-                self.errors.push(QalaError::UnknownType {
-                    span: *span,
-                    name: name.clone(),
-                });
-                QalaType::Unknown
+            TypeExpr::Primitive { kind, .. } => QalaType::from_prim_type(kind),
+            TypeExpr::Array { elem, size, .. } => {
+                QalaType::Array(Box::new(self.resolve_type(elem)), Some(*size as usize))
             }
-            ast::TypeExpr::Array { elem, size, .. } => {
-                QalaType::Array(Box::new(self.resolve_type_expr(elem)), Some(*size as usize))
+            TypeExpr::DynArray { elem, .. } => {
+                QalaType::Array(Box::new(self.resolve_type(elem)), None)
             }
-            ast::TypeExpr::DynArray { elem, .. } => {
-                QalaType::Array(Box::new(self.resolve_type_expr(elem)), None)
+            TypeExpr::Tuple { elems, .. } => {
+                QalaType::Tuple(elems.iter().map(|e| self.resolve_type(e)).collect())
             }
-            ast::TypeExpr::Tuple { elems, .. } => {
-                QalaType::Tuple(elems.iter().map(|e| self.resolve_type_expr(e)).collect())
-            }
-            ast::TypeExpr::Fn { params, ret, .. } => QalaType::Function {
-                params: params.iter().map(|p| self.resolve_type_expr(p)).collect(),
-                returns: Box::new(self.resolve_type_expr(ret)),
+            TypeExpr::Fn {
+                params,
+                ret,
+                effect,
+                ..
+            } => QalaType::Function {
+                params: params.iter().map(|p| self.resolve_type(p)).collect(),
+                returns: Box::new(self.resolve_type(ret)),
+                effect: effect.map_or(Latent::unsaid(), Latent::known),
             },
-            ast::TypeExpr::Generic { name, args, span } => {
-                if name == "Result" {
-                    if args.len() != 2 {
-                        self.errors.push(QalaError::Type {
-                            span: *span,
-                            message: "Result requires two type arguments".to_string(),
-                        });
-                        return QalaType::Unknown;
-                    }
-                    let ok = self.resolve_type_expr(&args[0]);
-                    let err = self.resolve_type_expr(&args[1]);
-                    return QalaType::Result(Box::new(ok), Box::new(err));
-                }
-                if name == "Option" {
-                    if args.len() != 1 {
-                        self.errors.push(QalaError::Type {
-                            span: *span,
-                            message: "Option requires one type argument".to_string(),
-                        });
-                        return QalaType::Unknown;
-                    }
-                    let inner = self.resolve_type_expr(&args[0]);
-                    return QalaType::Option(Box::new(inner));
-                }
-                self.errors.push(QalaError::Type {
-                    span: *span,
-                    message: format!("unknown generic type `{name}`"),
-                });
-                QalaType::Unknown
+            TypeExpr::Named { name, .. } if name == "FileHandle" => QalaType::FileHandle,
+            TypeExpr::Named { name, .. } if self.types.contains_key(name) => {
+                QalaType::Named(Symbol(name.clone()))
             }
+            TypeExpr::Named { name, span } => match name.as_str() {
+                "Result" | "Option" => self.wrong_type_args(name, *span),
+                _ => {
+                    self.errors.push(QalaError::UnknownType {
+                        span: *span,
+                        name: name.clone(),
+                    });
+                    QalaType::Unknown
+                }
+            },
+            TypeExpr::Generic { name, args, span } => match (name.as_str(), &args[..]) {
+                ("Result", [ok, err]) => QalaType::Result(
+                    Box::new(self.resolve_type(ok)),
+                    Box::new(self.resolve_type(err)),
+                ),
+                ("Option", [held]) => QalaType::Option(Box::new(self.resolve_type(held))),
+                ("Result" | "Option", _) => self.wrong_type_args(name, *span),
+                _ => {
+                    self.type_error(*span, format!("unknown generic type `{name}`"));
+                    QalaType::Unknown
+                }
+            },
         }
     }
-}
 
-/// bridge from the parser's `Effect` (records *which keyword appeared*) to an
-/// [`EffectSet`] (the bitfield the checker actually reasons about).
-fn effect_set_from_ast(e: &ast::Effect) -> EffectSet {
-    match e {
-        ast::Effect::Pure => EffectSet::pure(),
-        ast::Effect::Io => EffectSet::io(),
-        ast::Effect::Alloc => EffectSet::alloc(),
-        ast::Effect::Panic => EffectSet::panic(),
+    fn wrong_type_args(&mut self, name: &str, span: Span) -> QalaType {
+        let needs = match name {
+            "Result" => "two type arguments",
+            _ => "one type argument",
+        };
+        self.type_error(span, format!("{name} requires {needs}"));
+        QalaType::Unknown
     }
 }
 
@@ -666,23 +519,28 @@ impl<'src> Checker<'src> {
     /// of size > 0 and tuples DO carry their element types by value, so they
     /// contribute edges.
     fn detect_recursive_structs(&mut self) {
-        // alphabetical traversal order makes the chosen head deterministic
-        // when multiple structs participate in a single SCC.
-        let mut order = self.struct_decl_order.clone();
-        order.sort();
+        // in alphabetical order, so the same program always gets the same
+        // error.
+        let structs: BTreeMap<&String, &Vec<(String, QalaType)>> = self
+            .types
+            .iter()
+            .filter_map(|(name, info)| match &info.decl {
+                TypeDecl::Struct(fields) => Some((name, fields)),
+                _ => None,
+            })
+            .collect();
+        let order: Vec<String> = structs.keys().map(|name| name.to_string()).collect();
 
         // adjacency: struct name -> sorted list of by-value struct neighbours.
         let mut adj: HashMap<String, Vec<String>> = HashMap::new();
         for name in &order {
             let mut targets: BTreeSet<String> = BTreeSet::new();
-            if let Some(info) = self.symbols.structs.get(name) {
-                for (_, ty) in &info.fields {
-                    collect_by_value_targets(ty, &mut targets);
-                }
+            for (_, ty) in structs[name] {
+                collect_by_value_targets(ty, &mut targets);
             }
             let neighbours: Vec<String> = targets
                 .into_iter()
-                .filter(|n| self.symbols.structs.contains_key(n))
+                .filter(|n| structs.contains_key(n))
                 .collect();
             adj.insert(name.clone(), neighbours);
         }
@@ -726,10 +584,9 @@ impl<'src> Checker<'src> {
             }
             // span: the head struct's declaration site.
             let span = self
-                .symbols
-                .structs
+                .types
                 .get(&head)
-                .map(|s| s.span)
+                .map(|info| info.span)
                 .unwrap_or(Span::new(0, 0));
             self.errors
                 .push(QalaError::RecursiveStructByValue { span, path });
@@ -862,2409 +719,2325 @@ fn tarjan_scc(nodes: &[String], adj: &HashMap<String, Vec<String>>) -> Vec<Vec<S
     sccs
 }
 
-// ---- pass 2: bidirectional type checking -----------------------------------
+// ---- second pass: bodies ---------------------------------------------------
 
 impl<'src> Checker<'src> {
-    /// translate an untyped item into a typed one, fully checking bodies.
-    ///
-    /// for an `Item::Fn`, this opens a fresh scope, binds each parameter as
-    /// a `LocalInfo`, checks the body against the declared return type,
-    /// closes the scope (firing any per-scope warnings), and constructs the
-    /// `TypedFnDecl` with a placeholder effect that pass 3 finalises.
-    /// for the data-only item kinds (struct / enum / interface), the typed
-    /// shape is constructed directly from the resolved symbol-table entries.
-    fn check_item(&mut self, item: &ast::Item) -> typed_ast::TypedItem {
+    fn check_item(&mut self, item: &ast::Item) -> TypedItem {
+        let decl = |name: &String| self.types.get(name).map(|info| &info.decl);
         match item {
-            ast::Item::Fn(d) => self.check_fn_decl(d),
-            ast::Item::Struct(d) => typed_ast::TypedItem::Struct(typed_ast::TypedStructDecl {
+            ast::Item::Fn(d) => TypedItem::Fn(self.check_fn(d)),
+            ast::Item::Struct(d) => TypedItem::Struct(TypedStructDecl {
                 name: d.name.clone(),
-                fields: d
-                    .fields
-                    .iter()
-                    .map(|f| typed_ast::TypedField {
-                        name: f.name.clone(),
-                        ty: resolve_type_silent(&f.ty, &self.symbols),
-                        span: f.span,
-                    })
-                    .collect(),
-                span: d.span,
-            }),
-            ast::Item::Enum(d) => typed_ast::TypedItem::Enum(typed_ast::TypedEnumDecl {
-                name: d.name.clone(),
-                variants: d
-                    .variants
-                    .iter()
-                    .map(|v| typed_ast::TypedVariant {
-                        name: v.name.clone(),
-                        fields: v
-                            .fields
-                            .iter()
-                            .map(|t| resolve_type_silent(t, &self.symbols))
-                            .collect(),
-                        span: v.span,
-                    })
-                    .collect(),
-                span: d.span,
-            }),
-            ast::Item::Interface(d) => {
-                typed_ast::TypedItem::Interface(typed_ast::TypedInterfaceDecl {
-                    name: d.name.clone(),
-                    methods: d
-                        .methods
+                fields: match decl(&d.name) {
+                    Some(TypeDecl::Struct(fields)) => fields
                         .iter()
-                        .map(|m| typed_ast::TypedMethodSig {
-                            name: m.name.clone(),
-                            params: m
-                                .params
-                                .iter()
-                                .map(|p| typed_ast::TypedParam {
-                                    is_self: p.is_self,
-                                    name: p.name.clone(),
-                                    ty: if p.is_self {
-                                        QalaType::Unknown
-                                    } else if let Some(t) = &p.ty {
-                                        resolve_type_silent(t, &self.symbols)
-                                    } else {
-                                        QalaType::Unknown
-                                    },
-                                    default: None,
-                                    span: p.span,
-                                })
-                                .collect(),
-                            ret_ty: m
-                                .ret_ty
-                                .as_ref()
-                                .map(|t| resolve_type_silent(t, &self.symbols))
-                                .unwrap_or(QalaType::Void),
-                            effect: m
-                                .effect
-                                .as_ref()
-                                .map(effect_set_from_ast)
-                                .unwrap_or(EffectSet::pure()),
-                            span: m.span,
+                        .map(|(name, ty)| TypedField {
+                            name: name.clone(),
+                            ty: ty.clone(),
                         })
                         .collect(),
-                    span: d.span,
-                })
+                    _ => Vec::new(),
+                },
+                span: d.span,
+            }),
+            ast::Item::Enum(d) => TypedItem::Enum(TypedEnumDecl {
+                name: d.name.clone(),
+                variants: match decl(&d.name) {
+                    Some(TypeDecl::Enum(variants)) => variants
+                        .iter()
+                        .map(|(name, fields)| TypedVariant {
+                            name: name.clone(),
+                            fields: fields.clone(),
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                },
+                span: d.span,
+            }),
+            ast::Item::Interface(d) => TypedItem::Interface(TypedInterfaceDecl {
+                name: d.name.clone(),
+                span: d.span,
+            }),
+        }
+    }
+
+    fn check_fn(&mut self, d: &ast::FnDecl) -> TypedFnDecl {
+        let key = key_of(d);
+        let mut typed = TypedFnDecl {
+            type_name: d.type_name.clone(),
+            name: d.name.clone(),
+            params: Vec::new(),
+            ret_ty: QalaType::Void,
+            effect: EffectSet::pure(),
+            body: TypedBlock {
+                stmts: Vec::new(),
+                value: None,
+                ty: QalaType::Void,
+                span: d.body.span,
+            },
+            span: d.span,
+        };
+        // a second function with the same name has had its error already.
+        let Some(signature) = self.fns.get(&key).filter(|s| s.span == d.span).cloned() else {
+            return typed;
+        };
+        let mut scope: HashMap<String, Local> = HashMap::new();
+        let mut params = signature.params.iter();
+        for p in &d.params {
+            let ty = match (&d.type_name, p.is_self) {
+                (Some(ty), true) => QalaType::Named(Symbol(ty.clone())),
+                (None, true) => QalaType::Unknown,
+                (_, false) => params.next().map_or(QalaType::Unknown, |p| p.ty.clone()),
+            };
+            if let Some(default) = &p.default
+                && is_literal(default)
+            {
+                self.check_expr(default, &ty);
+            }
+            let local = Local {
+                ty: ty.clone(),
+                span: p.span,
+                used: false,
+                may_be_unused: true,
+            };
+            if scope.insert(p.name.clone(), local).is_some() {
+                self.type_error(p.span, format!("duplicate parameter `{}`", p.name));
+            }
+            typed.params.push(TypedParam {
+                is_self: p.is_self,
+                name: p.name.clone(),
+                ty,
+                span: p.span,
+            });
+        }
+        typed.ret_ty = signature.returns.clone();
+        self.returns = signature.returns.clone();
+        self.scopes = vec![scope];
+        typed.body = self.check_block(&d.body, Some(&signature.returns));
+        self.scopes.clear();
+        self.check_unmatched_defer(&d.body);
+        // the body may also end in a `return`, or never end.
+        if typed.body.value.is_none()
+            && typed.body.ty == QalaType::Void
+            && !matches!(signature.returns, QalaType::Void | QalaType::Unknown)
+        {
+            self.errors.push(QalaError::MissingReturn {
+                span: Span::new(d.body.span.end().saturating_sub(1), 1),
+                fn_name: d.name.clone(),
+                expected: signature.returns.display(),
+            });
+        }
+        self.bodies.push(Body {
+            key,
+            span: d.span,
+            says: signature.says,
+            calls: std::mem::take(&mut self.calls),
+        });
+        typed
+    }
+
+    fn pop_scope(&mut self) {
+        for (name, local) in self.scopes.pop().unwrap_or_default() {
+            if !local.may_be_unused && !local.used && !name.starts_with('_') {
+                self.warn(
+                    "unused_var",
+                    format!("unused variable `{name}`"),
+                    local.span,
+                    None,
+                );
             }
         }
     }
 
-    /// check whether a name names a stdlib resource-returning call. v1's
-    /// allow-list is `open` only; conservative: false negatives are
-    /// acceptable, false positives are not.
-    fn is_resource_returning(name: &str) -> bool {
-        matches!(name, "open")
+    /// check a block. with a `want`, its value is checked against that type.
+    fn check_block(&mut self, block: &ast::Block, want: Option<&QalaType>) -> TypedBlock {
+        self.scopes.push(HashMap::new());
+        let mut stmts = Vec::with_capacity(block.stmts.len());
+        let mut left = false;
+        let mut warned = false;
+        let unreachable = |c: &mut Self, span: Span| {
+            c.warn(
+                "unreachable_code",
+                "unreachable statement after `return`, `break`, or `continue`".to_string(),
+                span,
+                None,
+            );
+        };
+        for stmt in &block.stmts {
+            if left && !warned {
+                unreachable(self, stmt.span());
+                warned = true;
+            }
+            let (typed, leaves) = self.check_stmt(stmt);
+            stmts.push(typed);
+            left |= leaves;
+        }
+        let value = block.value.as_ref().map(|value| {
+            if left && !warned {
+                unreachable(self, value.span());
+            }
+            Box::new(match want {
+                Some(want) => self.check_expr(value, want),
+                None => self.infer(value, None),
+            })
+        });
+        self.pop_scope();
+        let ty = match (&value, want) {
+            _ if left => QalaType::Never,
+            (Some(value), _) if *value.ty() == QalaType::Never => QalaType::Never,
+            // the value has been checked against it, so this is what it is now.
+            (Some(_), Some(want)) => want.clone(),
+            (Some(value), None) => value.ty().clone(),
+            (None, _) => QalaType::Void,
+        };
+        TypedBlock {
+            stmts,
+            value,
+            ty,
+            span: block.span,
+        }
     }
 
-    /// extract the handle name closed by a defer's body. recognizes
-    /// `close(name)` and `name.close()`. returns `None` for any other
-    /// shape.
-    fn extract_closed_handle(expr: &ast::Expr) -> Option<String> {
-        match expr {
-            ast::Expr::Call { callee, args, .. } => {
-                if let ast::Expr::Ident { name, .. } = callee.as_ref()
-                    && name == "close"
-                    && args.len() == 1
-                    && let ast::Expr::Ident { name: h, .. } = &args[0]
-                {
-                    return Some(h.clone());
-                }
-                None
-            }
-            ast::Expr::MethodCall {
-                receiver,
+    /// check a statement, and say whether control always leaves the block at it.
+    fn check_stmt(&mut self, stmt: &Stmt) -> (TypedStmt, bool) {
+        match stmt {
+            Stmt::Let {
                 name,
-                args,
+                ty,
+                init,
+                span,
                 ..
             } => {
-                if name == "close"
-                    && args.is_empty()
-                    && let ast::Expr::Ident { name: h, .. } = receiver.as_ref()
-                {
-                    return Some(h.clone());
+                let (init, bound) = match ty {
+                    Some(annotation) => {
+                        let want = self.resolve_type(annotation);
+                        let guided = std::mem::replace(&mut self.guided, false);
+                        let init = self.check_expr(init, &want);
+                        if !self.guided && *init.ty() == want && want != QalaType::Unknown {
+                            self.warn(
+                                "redundant_annotation",
+                                format!(
+                                    "redundant type annotation: `{want}` matches the inferred type"
+                                ),
+                                annotation.span(),
+                                None,
+                            );
+                        }
+                        self.guided |= guided;
+                        (init, want)
+                    }
+                    None => {
+                        let init = self.infer(init, None);
+                        let ty = init.ty().clone();
+                        (init, ty)
+                    }
+                };
+                let leaves = *init.ty() == QalaType::Never;
+                self.warn_if_shadowed(name, *span);
+                if let Some(scope) = self.scopes.last_mut() {
+                    scope.insert(
+                        name.clone(),
+                        Local {
+                            ty: bound.clone(),
+                            span: *span,
+                            used: false,
+                            may_be_unused: false,
+                        },
+                    );
                 }
-                None
+                let typed = TypedStmt::Let {
+                    name: name.clone(),
+                    ty: bound,
+                    init,
+                    span: *span,
+                };
+                (typed, leaves)
             }
-            _ => None,
+            Stmt::If {
+                cond,
+                then_block,
+                else_branch,
+                span,
+            } => {
+                let cond = self.check_expr(cond, &QalaType::Bool);
+                let then_block = self.check_block(then_block, None);
+                let (else_branch, else_leaves) = match else_branch {
+                    Some(ast::ElseBranch::Block(block)) => {
+                        let block = self.check_block(block, None);
+                        let leaves = block.ty == QalaType::Never;
+                        (Some(TypedElseBranch::Block(block)), leaves)
+                    }
+                    Some(ast::ElseBranch::If(stmt)) => {
+                        let (stmt, leaves) = self.check_stmt(stmt);
+                        (Some(TypedElseBranch::If(Box::new(stmt))), leaves)
+                    }
+                    None => (None, false),
+                };
+                let leaves = then_block.ty == QalaType::Never && else_leaves;
+                let typed = TypedStmt::If {
+                    cond,
+                    then_block,
+                    else_branch,
+                    span: *span,
+                };
+                (typed, leaves)
+            }
+            Stmt::While { cond, body, span } => {
+                let cond = self.check_expr(cond, &QalaType::Bool);
+                self.loops.push(false);
+                let body = self.check_block(body, None);
+                let has_break = self.loops.pop() == Some(true);
+                let forever = matches!(cond, TypedExpr::Bool { value: true, .. });
+                let typed = TypedStmt::While {
+                    cond,
+                    body,
+                    span: *span,
+                };
+                (typed, forever && !has_break)
+            }
+            Stmt::For {
+                var,
+                iter,
+                body,
+                span,
+            } => {
+                let iter = self.infer(iter, None);
+                let var_ty = match iter.ty() {
+                    QalaType::Array(elem, _) => (**elem).clone(),
+                    QalaType::Unknown => QalaType::Unknown,
+                    _ => {
+                        self.type_error(iter.span(), "for loop expects an array or range");
+                        QalaType::Unknown
+                    }
+                };
+                self.scopes.push(HashMap::from([(
+                    var.clone(),
+                    Local {
+                        ty: var_ty.clone(),
+                        span: *span,
+                        used: false,
+                        may_be_unused: true,
+                    },
+                )]));
+                self.loops.push(false);
+                let body = self.check_block(body, None);
+                self.loops.pop();
+                self.pop_scope();
+                let typed = TypedStmt::For {
+                    var: var.clone(),
+                    var_ty,
+                    iter,
+                    body,
+                    span: *span,
+                };
+                (typed, false)
+            }
+            Stmt::Return { value, span } => {
+                self.can_leave("return", *span);
+                let returns = self.returns.clone();
+                let value = value.as_ref().map(|v| self.check_expr(v, &returns));
+                if value.is_none() && !matches!(returns, QalaType::Void | QalaType::Unknown) {
+                    self.mismatch(*span, returns.display(), &QalaType::Void);
+                }
+                (TypedStmt::Return { value, span: *span }, true)
+            }
+            Stmt::Break { span } => {
+                match self.loops.last_mut() {
+                    Some(has_break) => *has_break = true,
+                    None => self.no_loop("break", *span),
+                }
+                (TypedStmt::Break { span: *span }, true)
+            }
+            Stmt::Continue { span } => {
+                if self.loops.is_empty() {
+                    self.no_loop("continue", *span);
+                }
+                (TypedStmt::Continue { span: *span }, true)
+            }
+            Stmt::Defer { expr, span } => {
+                let place = std::mem::replace(&mut self.place, Place::Defer);
+                let loops = std::mem::take(&mut self.loops);
+                let expr = self.infer(expr, None);
+                self.place = place;
+                self.loops = loops;
+                (TypedStmt::Defer { expr, span: *span }, false)
+            }
+            Stmt::Expr { expr, span } => {
+                let expr = self.infer(expr, None);
+                let leaves = *expr.ty() == QalaType::Never;
+                (TypedStmt::Expr { expr, span: *span }, leaves)
+            }
         }
     }
 
-    /// scan a block (and recursively, its nested blocks) for resource
-    /// bindings without a matching `defer close`.
+    /// `return` and `?` leave a function. a `defer` runs when it is already
+    /// leaving, and a `comptime` runs when there is no function yet.
+    fn can_leave(&mut self, what: &str, span: Span) {
+        let place = match self.place {
+            Place::Body => return,
+            Place::Defer => "a deferred expression",
+            Place::Comptime => "`comptime`",
+        };
+        self.type_error(span, format!("`{what}` can't be used inside {place}"));
+    }
+
+    /// a loop around the `defer` or the `comptime` doesn't count.
+    fn no_loop(&mut self, what: &str, span: Span) {
+        if self.place == Place::Body {
+            self.type_error(span, format!("`{what}` only works inside a loop"));
+        } else {
+            self.can_leave(what, span);
+        }
+    }
+
+    fn warn_if_shadowed(&mut self, name: &str, span: Span) {
+        let outer = self.scopes.len().saturating_sub(1);
+        let Some(prior) = self.scopes[..outer]
+            .iter()
+            .find_map(|scope| scope.get(name))
+        else {
+            return;
+        };
+        let (line, column) = self.lines.location(self.src, prior.span.start as usize);
+        self.warn(
+            "shadowed_var",
+            format!("`{name}` shadows a binding from an outer scope"),
+            span,
+            Some(format!("the prior binding is at line {line}:{column}")),
+        );
+    }
+
+    /// warn about a `let f = open(...)` with no `defer close(f)` in the same
+    /// block. a file that the block hands on is somebody else's to close.
     fn check_unmatched_defer(&mut self, block: &ast::Block) {
-        // collect bindings of the form `let h = open(...)` in this block's
-        // stmts -- only at this level; nested blocks are handled by the
-        // recursion below.
-        let mut handle_bindings: Vec<(String, Span)> = Vec::new();
+        let is_name = |e: &Expr, name: &str| matches!(e, Expr::Ident { name: n, .. } if n == name);
         for stmt in &block.stmts {
-            if let ast::Stmt::Let {
+            if let Stmt::Let {
                 name, init, span, ..
             } = stmt
-                && let ast::Expr::Call { callee, .. } = init
-                && let ast::Expr::Ident { name: cname, .. } = callee.as_ref()
-                && Self::is_resource_returning(cname)
+                && let Expr::Call { callee, .. } = init
+                && is_name(callee, "open")
             {
-                handle_bindings.push((name.clone(), *span));
+                let handled = block.stmts.iter().any(|stmt| match stmt {
+                    Stmt::Defer { expr, .. } => match expr {
+                        Expr::Call { callee, args, .. } => {
+                            is_name(callee, "close") && args.iter().any(|a| is_name(a, name))
+                        }
+                        Expr::MethodCall {
+                            receiver,
+                            name: method,
+                            ..
+                        } => method == "close" && is_name(receiver, name),
+                        _ => false,
+                    },
+                    Stmt::Return { value: Some(v), .. } => is_name(v, name),
+                    _ => false,
+                }) || block.value.as_ref().is_some_and(|v| is_name(v, name));
+                if !handled {
+                    self.warn(
+                        "unmatched_defer",
+                        format!("resource `{name}` is acquired without a matching `defer close`"),
+                        *span,
+                        None,
+                    );
+                }
             }
+            self.check_unmatched_defer_in(stmt);
         }
-        // collect closed handle names from same-block defer statements.
-        let mut closed: BTreeSet<String> = BTreeSet::new();
-        for stmt in &block.stmts {
-            if let ast::Stmt::Defer { expr, .. } = stmt
-                && let Some(h) = Self::extract_closed_handle(expr)
-            {
-                closed.insert(h);
-            }
-        }
-        // fire unmatched_defer for any handle binding with no matching close.
-        for (name, span) in &handle_bindings {
-            if !closed.contains(name) {
-                let w = QalaWarning {
-                    category: "unmatched_defer".to_string(),
-                    message: format!(
-                        "resource `{name}` is acquired without a matching `defer close`"
-                    ),
-                    span: *span,
-                    note: None,
-                };
-                self.emit_warning(w);
-            }
-        }
-        // recurse into nested blocks.
-        for stmt in &block.stmts {
-            self.check_unmatched_defer_stmt(stmt);
-        }
-        // also recurse into the trailing value's block, if it is one.
-        if let Some(boxed) = &block.value
-            && let ast::Expr::Block { block: inner, .. } = boxed.as_ref()
+        if let Some(value) = &block.value
+            && let Expr::Block { block, .. } = value.as_ref()
         {
-            self.check_unmatched_defer(inner);
+            self.check_unmatched_defer(block);
         }
     }
 
-    /// recurse the defer-mismatch scan through one statement. for `if`,
-    /// visits the then-block and the full else chain (including arbitrarily
-    /// deep `else if` nesting) so every branch is checked.
-    fn check_unmatched_defer_stmt(&mut self, stmt: &ast::Stmt) {
+    fn check_unmatched_defer_in(&mut self, stmt: &Stmt) {
         match stmt {
-            ast::Stmt::If {
+            Stmt::If {
                 then_block,
                 else_branch,
                 ..
             } => {
                 self.check_unmatched_defer(then_block);
                 match else_branch {
-                    Some(ast::ElseBranch::Block(b)) => self.check_unmatched_defer(b),
-                    Some(ast::ElseBranch::If(boxed)) => {
-                        // recurse into the nested if-stmt so else-if chains
-                        // of any depth are all visited.
-                        self.check_unmatched_defer_stmt(boxed);
-                    }
+                    Some(ast::ElseBranch::Block(block)) => self.check_unmatched_defer(block),
+                    Some(ast::ElseBranch::If(stmt)) => self.check_unmatched_defer_in(stmt),
                     None => {}
                 }
             }
-            ast::Stmt::While { body, .. } => self.check_unmatched_defer(body),
-            ast::Stmt::For { body, .. } => self.check_unmatched_defer(body),
+            Stmt::While { body, .. } | Stmt::For { body, .. } => self.check_unmatched_defer(body),
             _ => {}
         }
     }
+}
 
-    /// check a single fn declaration: open a scope, bind params, walk the
-    /// body, close the scope, build the `TypedFnDecl`.
-    fn check_fn_decl(&mut self, d: &ast::FnDecl) -> typed_ast::TypedItem {
-        let ret_ty = d
-            .ret_ty
-            .as_ref()
-            .map(|t| resolve_type_silent(t, &self.symbols))
-            .unwrap_or(QalaType::Void);
-        let annotated_effect = d.effect.as_ref().map(effect_set_from_ast);
-        // typed-params: resolve each type and bind it as a LocalInfo with
-        // is_param=true so the `unused_var` rule never fires on a param.
-        let mut typed_params: Vec<typed_ast::TypedParam> = Vec::with_capacity(d.params.len());
-        let mut param_locals: Vec<(String, LocalInfo)> = Vec::with_capacity(d.params.len());
-        for p in &d.params {
-            let ty = if p.is_self {
-                match &d.type_name {
-                    Some(t) => QalaType::Named(Symbol(t.clone())),
-                    None => QalaType::Unknown,
-                }
-            } else if let Some(t) = &p.ty {
-                resolve_type_silent(t, &self.symbols)
-            } else {
-                QalaType::Unknown
-            };
-            typed_params.push(typed_ast::TypedParam {
-                is_self: p.is_self,
-                name: p.name.clone(),
-                ty: ty.clone(),
-                default: None,
-                span: p.span,
-            });
-            param_locals.push((
-                p.name.clone(),
-                LocalInfo {
-                    ty,
-                    span: p.span,
-                    is_mut: false,
-                    used: false,
-                    is_param: true,
-                },
-            ));
+// ---- expressions -----------------------------------------------------------
+
+impl<'src> Checker<'src> {
+    /// check an expression that has to have a type.
+    fn check_expr(&mut self, expr: &Expr, want: &QalaType) -> TypedExpr {
+        let typed = self.infer(expr, Some(want));
+        if typed.ty() != want {
+            self.guided = true;
         }
-        // open the function-body scope, bind parameters.
-        self.fn_ctx = Some(FnCtx {
-            name: d.name.clone(),
-            type_name: d.type_name.clone(),
-            ret_ty: ret_ty.clone(),
-            annotated_effect,
-            body_intrinsic: EffectSet::pure(),
-            called_fns: Vec::new(),
-            callsites_to_check: Vec::new(),
-        });
-        let mut scope: HashMap<String, LocalInfo> = HashMap::new();
-        for (name, info) in param_locals {
-            scope.insert(name, info);
-        }
-        self.scopes.push(scope);
-
-        // check the body against the declared return type.
-        let body = self.check_block(&d.body, Some(&ret_ty));
-        // unmatched_defer scan: walk the body looking for `let h = open(...)`
-        // without a same-scope `defer close(h)`.
-        self.check_unmatched_defer(&d.body);
-
-        // missing-return check: a function declared to return a non-Void type
-        // must produce a value (a trailing block expression or a return
-        // statement on every path). v1's check is simple: if ret_ty != Void
-        // and the body's trailing value is None AND the body does not end
-        // with a Return statement, emit MissingReturn.
-        if !ret_ty.types_match(&QalaType::Void) && body.value.is_none() {
-            let ends_in_return = d
-                .body
-                .stmts
-                .last()
-                .map(|s| matches!(s, ast::Stmt::Return { .. }))
-                .unwrap_or(false);
-            // also accept an if-with-returns or a while-with-returns -- v1
-            // does not do dataflow, so any non-Return tail with a Void
-            // trailing value triggers the warning. picking up the trailing
-            // brace as the span: the closing token is the body's span.end.
-            if !ends_in_return {
-                let span = Span::new(d.body.span.end().saturating_sub(1), 1);
-                self.errors.push(QalaError::MissingReturn {
-                    span,
-                    fn_name: d.name.clone(),
-                    expected: ret_ty.display(),
-                });
-            }
-        }
-
-        // pop the function scope; fire any unused_var warnings.
-        if let Some(scope) = self.scopes.pop() {
-            for (name, info) in scope {
-                if !info.is_param && !info.used && !name.starts_with('_') {
-                    let w = QalaWarning {
-                        category: "unused_var".to_string(),
-                        message: format!("unused variable `{name}`"),
-                        span: info.span,
-                        note: None,
-                    };
-                    self.emit_warning(w);
-                }
-            }
-        }
-
-        // pull the FnCtx; pass 3 will read body_intrinsic / called_fns /
-        // callsites_to_check to settle effect inference.
-        let ctx = self.fn_ctx.take();
-        if let Some(ctx) = ctx {
-            // record the per-fn body-effect record for pass 3.
-            let key = FnKey {
-                type_name: d.type_name.clone(),
-                name: d.name.clone(),
-            };
-            self.body_records.insert(
-                key,
-                BodyEffectRecord {
-                    intrinsic: ctx.body_intrinsic,
-                    called: ctx.called_fns,
-                    callsites_to_check: ctx.callsites_to_check,
-                },
-            );
-        }
-
-        typed_ast::TypedItem::Fn(typed_ast::TypedFnDecl {
-            type_name: d.type_name.clone(),
-            name: d.name.clone(),
-            params: typed_params,
-            ret_ty,
-            effect: annotated_effect.unwrap_or(EffectSet::pure()),
-            body,
-            span: d.span,
-        })
+        self.require(typed.ty(), want, typed.span());
+        typed
     }
 
-    /// check a block: open a scope, walk each statement, then either check
-    /// or infer the trailing value. fire unreachable-code warnings inside
-    /// the loop; fire unused-var warnings when the scope is popped.
-    fn check_block(
-        &mut self,
-        block: &ast::Block,
-        expected: Option<&QalaType>,
-    ) -> typed_ast::TypedBlock {
-        // a top-level fn body's scope is already on the stack (with params);
-        // for any nested block we push a fresh scope so name resolution and
-        // unused_var fire correctly.
-        let pushed_scope = !self.scopes.is_empty();
-        if pushed_scope {
-            self.scopes.push(HashMap::new());
-        }
-        let mut typed_stmts: Vec<typed_ast::TypedStmt> = Vec::with_capacity(block.stmts.len());
-        let mut terminator: Option<Span> = None;
-        let mut warned_unreachable = false;
-        for stmt in &block.stmts {
-            if terminator.is_some() && !warned_unreachable {
-                let w = QalaWarning {
-                    category: "unreachable_code".to_string(),
-                    message: "unreachable statement after `return`, `break`, or `continue`"
-                        .to_string(),
-                    span: stmt.span(),
-                    note: None,
-                };
-                self.emit_warning(w);
-                warned_unreachable = true;
-                // still walk the stmt so types resolve; the warning fires
-                // exactly once per block.
-            }
-            let typed_stmt = self.check_stmt(stmt);
-            let is_terminator = matches!(
-                stmt,
-                ast::Stmt::Return { .. } | ast::Stmt::Break { .. } | ast::Stmt::Continue { .. }
-            );
-            if is_terminator && terminator.is_none() {
-                terminator = Some(stmt.span());
-            }
-            typed_stmts.push(typed_stmt);
-        }
-        let (typed_value, value_ty) = match &block.value {
-            Some(v) => {
-                let typed = match expected {
-                    Some(ty) => self.check_expr(v, ty),
-                    None => self.infer_expr(v),
-                };
-                let ty = typed.ty().clone();
-                (Some(Box::new(typed)), ty)
-            }
-            None => (None, QalaType::Void),
-        };
-        // pop the nested scope, fire unused_var.
-        if pushed_scope && let Some(scope) = self.scopes.pop() {
-            for (name, info) in scope {
-                if !info.is_param && !info.used && !name.starts_with('_') {
-                    let w = QalaWarning {
-                        category: "unused_var".to_string(),
-                        message: format!("unused variable `{name}`"),
-                        span: info.span,
-                        note: None,
-                    };
-                    self.emit_warning(w);
-                }
-            }
-        }
-        typed_ast::TypedBlock {
-            stmts: typed_stmts,
-            value: typed_value,
-            ty: value_ty,
-            span: block.span,
-        }
-    }
-
-    /// check a single statement.
-    fn check_stmt(&mut self, stmt: &ast::Stmt) -> typed_ast::TypedStmt {
-        match stmt {
-            ast::Stmt::Let {
-                is_mut,
-                name,
-                ty,
-                init,
-                span,
-            } => {
-                let (typed_init, decl_ty) = match ty {
-                    Some(t) => {
-                        let expected = resolve_type_silent(t, &self.symbols);
-                        let typed_init = self.check_expr(init, &expected);
-                        // redundant_annotation: fire iff the inferred type
-                        // strictly equals the declared type (not via the
-                        // Unknown wildcard, which would let typos slip).
-                        if types_strictly_equal(typed_init.ty(), &expected) {
-                            let w = QalaWarning {
-                                category: "redundant_annotation".to_string(),
-                                message: format!(
-                                    "redundant type annotation: `{}` matches the inferred type",
-                                    expected.display()
-                                ),
-                                span: t.span(),
-                                note: None,
-                            };
-                            self.emit_warning(w);
-                        }
-                        // structural-interface check: when the declared type
-                        // is an interface and the initializer types to a
-                        // named-struct, ensure the struct satisfies the
-                        // interface.
-                        if let QalaType::Named(Symbol(iname)) = &expected
-                            && self.symbols.interfaces.contains_key(iname)
-                            && let QalaType::Named(Symbol(_)) = typed_init.ty()
-                        {
-                            let init_ty = typed_init.ty().clone();
-                            self.check_satisfies(&init_ty, iname, *span);
-                        }
-                        (typed_init, expected)
-                    }
-                    None => {
-                        let typed_init = self.infer_expr(init);
-                        let ty = typed_init.ty().clone();
-                        (typed_init, ty)
-                    }
-                };
-                // shadowed_var: if any outer scope (not the topmost) has a
-                // binding with the same name, warn.
-                let topmost = self.scopes.len().saturating_sub(1);
-                let mut prior_span: Option<Span> = None;
-                for (idx, scope) in self.scopes.iter().enumerate() {
-                    if idx == topmost {
-                        break;
-                    }
-                    if let Some(prior) = scope.get(name) {
-                        prior_span = Some(prior.span);
-                        break;
-                    }
-                }
-                if let Some(prior) = prior_span {
-                    let (l, c) = self.line_index.location(self.src, prior.start as usize);
-                    let w = QalaWarning {
-                        category: "shadowed_var".to_string(),
-                        message: format!("`{name}` shadows a binding from an outer scope"),
-                        span: *span,
-                        note: Some(format!("the prior binding is at line {l}:{c}")),
-                    };
-                    self.emit_warning(w);
-                }
-                // bind in the topmost scope.
-                if let Some(scope) = self.scopes.last_mut() {
-                    scope.insert(
-                        name.clone(),
-                        LocalInfo {
-                            ty: decl_ty.clone(),
-                            span: *span,
-                            is_mut: *is_mut,
-                            used: false,
-                            is_param: false,
-                        },
-                    );
-                }
-                typed_ast::TypedStmt::Let {
-                    is_mut: *is_mut,
-                    name: name.clone(),
-                    ty: decl_ty,
-                    init: typed_init,
-                    span: *span,
-                }
-            }
-            ast::Stmt::If {
-                cond,
-                then_block,
-                else_branch,
-                span,
-            } => {
-                let typed_cond = self.check_expr(cond, &QalaType::Bool);
-                let typed_then = self.check_block(then_block, None);
-                let typed_else = match else_branch {
-                    Some(ast::ElseBranch::Block(b)) => {
-                        Some(typed_ast::TypedElseBranch::Block(self.check_block(b, None)))
-                    }
-                    Some(ast::ElseBranch::If(b)) => {
-                        let inner = self.check_stmt(b);
-                        Some(typed_ast::TypedElseBranch::If(Box::new(inner)))
-                    }
-                    None => None,
-                };
-                typed_ast::TypedStmt::If {
-                    cond: typed_cond,
-                    then_block: typed_then,
-                    else_branch: typed_else,
-                    span: *span,
-                }
-            }
-            ast::Stmt::While { cond, body, span } => {
-                let typed_cond = self.check_expr(cond, &QalaType::Bool);
-                let typed_body = self.check_block(body, None);
-                typed_ast::TypedStmt::While {
-                    cond: typed_cond,
-                    body: typed_body,
-                    span: *span,
-                }
-            }
-            ast::Stmt::For {
-                var,
-                iter,
-                body,
-                span,
-            } => {
-                let typed_iter = self.infer_expr(iter);
-                // element type: an Array's elem, or i64 for a Range
-                // (Range expressions resolve their ty to Array(elem=I64, None)
-                // per the convention chosen below in infer_expr).
-                let var_ty = match typed_iter.ty() {
-                    QalaType::Array(elem, _) => (**elem).clone(),
-                    QalaType::Unknown => QalaType::Unknown,
-                    _ => {
-                        self.errors.push(QalaError::Type {
-                            span: iter.span(),
-                            message: "for loop expects an array or range".to_string(),
-                        });
-                        QalaType::Unknown
-                    }
-                };
-                // open a one-binding scope holding the loop variable.
-                let mut scope: HashMap<String, LocalInfo> = HashMap::new();
-                scope.insert(
-                    var.clone(),
-                    LocalInfo {
-                        ty: var_ty.clone(),
-                        span: *span,
-                        is_mut: false,
-                        // the loop variable is treated like a parameter
-                        // (open question 4 style) -- never fires unused_var.
-                        used: false,
-                        is_param: true,
-                    },
-                );
-                self.scopes.push(scope);
-                let typed_body = self.check_block(body, None);
-                self.scopes.pop();
-                typed_ast::TypedStmt::For {
-                    var: var.clone(),
-                    var_ty,
-                    iter: typed_iter,
-                    body: typed_body,
-                    span: *span,
-                }
-            }
-            ast::Stmt::Return { value, span } => {
-                let typed_value = match value {
-                    Some(v) => {
-                        let expected = self.fn_ctx.as_ref().map(|c| c.ret_ty.clone());
-                        let typed = match expected {
-                            Some(ty) => self.check_expr(v, &ty),
-                            None => self.infer_expr(v),
-                        };
-                        Some(typed)
-                    }
-                    None => {
-                        // bare `return` is legal iff ret_ty is Void.
-                        if let Some(ctx) = &self.fn_ctx
-                            && !ctx.ret_ty.types_match(&QalaType::Void)
-                        {
-                            self.errors.push(QalaError::TypeMismatch {
-                                span: *span,
-                                expected: ctx.ret_ty.display(),
-                                found: "void".to_string(),
-                            });
-                        }
-                        None
-                    }
-                };
-                typed_ast::TypedStmt::Return {
-                    value: typed_value,
-                    span: *span,
-                }
-            }
-            ast::Stmt::Break { span } => typed_ast::TypedStmt::Break { span: *span },
-            ast::Stmt::Continue { span } => typed_ast::TypedStmt::Continue { span: *span },
-            ast::Stmt::Defer { expr, span } => {
-                let typed_expr = self.infer_expr(expr);
-                typed_ast::TypedStmt::Defer {
-                    expr: typed_expr,
-                    span: *span,
-                }
-            }
-            ast::Stmt::Expr { expr, span } => {
-                let typed_expr = self.infer_expr(expr);
-                typed_ast::TypedStmt::Expr {
-                    expr: typed_expr,
-                    span: *span,
-                }
-            }
-        }
-    }
-
-    /// look a name up in the active scope chain (top -> outer); on a hit,
-    /// mark the LocalInfo as used and return its type. on a miss in scopes,
-    /// fall back to the user fn table; on a miss there, fall back to the
-    /// stdlib signatures table. returns `None` if nothing matched.
-    fn lookup(&mut self, name: &str) -> Option<QalaType> {
-        for scope in self.scopes.iter_mut().rev() {
-            if let Some(info) = scope.get_mut(name) {
-                info.used = true;
-                return Some(info.ty.clone());
-            }
-        }
-        // user-defined free function?
-        let key = FnKey {
-            type_name: None,
-            name: name.to_string(),
-        };
-        if let Some(info) = self.symbols.fns.get(&key) {
-            let params: Vec<QalaType> = info.params.iter().map(|(_, ty, _)| ty.clone()).collect();
-            return Some(QalaType::Function {
-                params,
-                returns: Box::new(info.ret_ty.clone()),
-            });
-        }
-        // stdlib?
-        let stdlib = stdlib_signatures();
-        if let Some(entry) = stdlib
-            .iter()
-            .find(|e| e.type_name.is_none() && e.name == name)
-        {
-            return Some(QalaType::Function {
-                params: entry.params.clone(),
-                returns: Box::new(entry.ret_ty.clone()),
-            });
-        }
-        None
-    }
-
-    /// infer the type of an expression, producing a typed node.
-    ///
-    /// every variant of `ast::Expr` is dispatched; type errors emit a
-    /// `QalaError` and the result carries `QalaType::Unknown` so subsequent
-    /// `types_match` calls don't cascade. recursion is capped at
-    /// [`MAX_DEPTH`] -- past the cap, a `QalaError::Type` is emitted and a
-    /// poison-typed `Int` placeholder returned so the walk unwinds cleanly.
-    fn infer_expr(&mut self, expr: &ast::Expr) -> typed_ast::TypedExpr {
-        self.depth = self.depth.saturating_add(1);
-        if self.depth > MAX_DEPTH {
-            self.errors.push(QalaError::Type {
-                span: expr.span(),
-                message: "expression nests too deeply".to_string(),
-            });
-            self.depth = self.depth.saturating_sub(1);
-            return typed_ast::TypedExpr::Int {
+    /// give an expression a type. a `want` is what the caller will check the
+    /// result against. it tells a `None` what it would hold, and things made of
+    /// other values, like an array or a `match`, check each part against it.
+    fn infer(&mut self, expr: &Expr, want: Option<&QalaType>) -> TypedExpr {
+        self.depth += 1;
+        let typed = if self.depth > MAX_DEPTH {
+            self.type_error(expr.span(), "expression nests too deeply");
+            TypedExpr::Int {
                 value: 0,
                 ty: QalaType::Unknown,
                 span: expr.span(),
-            };
-        }
-        let out = self.infer_expr_inner(expr);
-        self.depth = self.depth.saturating_sub(1);
-        out
+            }
+        } else {
+            self.infer_inner(expr, want)
+        };
+        self.depth -= 1;
+        typed
     }
 
-    /// the body of [`Self::infer_expr`]; split so the depth guard is exactly
-    /// once at the top.
-    fn infer_expr_inner(&mut self, expr: &ast::Expr) -> typed_ast::TypedExpr {
+    fn infer_inner(&mut self, expr: &Expr, want: Option<&QalaType>) -> TypedExpr {
         match expr {
-            ast::Expr::Int { value, span } => typed_ast::TypedExpr::Int {
+            Expr::Int { value, span } => TypedExpr::Int {
                 value: *value,
                 ty: QalaType::I64,
                 span: *span,
             },
-            ast::Expr::Float { value, span } => typed_ast::TypedExpr::Float {
+            Expr::Float { value, span } => TypedExpr::Float {
                 value: *value,
                 ty: QalaType::F64,
                 span: *span,
             },
-            ast::Expr::Byte { value, span } => typed_ast::TypedExpr::Byte {
+            Expr::Byte { value, span } => TypedExpr::Byte {
                 value: *value,
                 ty: QalaType::Byte,
                 span: *span,
             },
-            ast::Expr::Str { value, span } => typed_ast::TypedExpr::Str {
+            Expr::Str { value, span } => TypedExpr::Str {
                 value: value.clone(),
                 ty: QalaType::Str,
                 span: *span,
             },
-            ast::Expr::Bool { value, span } => typed_ast::TypedExpr::Bool {
+            Expr::Bool { value, span } => TypedExpr::Bool {
                 value: *value,
                 ty: QalaType::Bool,
                 span: *span,
             },
-            ast::Expr::Ident { name, span } => {
-                // Some/None/Ok/Err names that appear bare (no call) are
-                // also legal -- they look like idents to the parser. handle
-                // None/Triangle-like constructors specially: lookup misses
-                // are an UndefinedName unless the name is a known
-                // zero-arg constructor.
-                if let Some(ty) = self.lookup(name) {
-                    return typed_ast::TypedExpr::Ident {
-                        name: name.clone(),
-                        ty,
-                        span: *span,
-                    };
-                }
-                // is this a zero-data enum variant from any known enum?
-                let mut variant_match: Option<String> = None;
-                for (enum_name, info) in &self.symbols.enums {
-                    if info
-                        .variants
-                        .iter()
-                        .any(|(vn, fields)| vn == name && fields.is_empty())
-                    {
-                        variant_match = Some(enum_name.clone());
-                        break;
-                    }
-                }
-                if let Some(enum_name) = variant_match {
-                    return typed_ast::TypedExpr::Ident {
-                        name: name.clone(),
-                        ty: QalaType::Named(Symbol(enum_name)),
-                        span: *span,
-                    };
-                }
-                self.errors.push(QalaError::UndefinedName {
-                    span: *span,
-                    name: name.clone(),
-                });
-                typed_ast::TypedExpr::Ident {
-                    name: name.clone(),
-                    ty: QalaType::Unknown,
+            Expr::Ident { name, span } => self.infer_name(name, want, *span),
+            Expr::Paren { inner, span } => {
+                let inner = Box::new(self.infer(inner, want));
+                TypedExpr::Paren {
+                    ty: inner.ty().clone(),
+                    inner,
                     span: *span,
                 }
             }
-            ast::Expr::Paren { inner, span } => {
-                let typed_inner = self.infer_expr(inner);
-                let ty = typed_inner.ty().clone();
-                typed_ast::TypedExpr::Paren {
-                    inner: Box::new(typed_inner),
+            Expr::Tuple { elems, span } => {
+                let wants = match want {
+                    Some(QalaType::Tuple(wants)) if wants.len() == elems.len() => Some(wants),
+                    _ => None,
+                };
+                let elems: Vec<_> = elems
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| match wants {
+                        Some(wants) => self.check_expr(e, &wants[i]),
+                        None => self.infer(e, None),
+                    })
+                    .collect();
+                let ty = match (wants, want) {
+                    (Some(_), Some(want)) => want.clone(),
+                    _ => QalaType::Tuple(elems.iter().map(|e| e.ty().clone()).collect()),
+                };
+                TypedExpr::Tuple {
+                    elems,
                     ty,
                     span: *span,
                 }
             }
-            ast::Expr::Tuple { elems, span } => {
-                let typed_elems: Vec<typed_ast::TypedExpr> =
-                    elems.iter().map(|e| self.infer_expr(e)).collect();
-                let ty = QalaType::Tuple(typed_elems.iter().map(|e| e.ty().clone()).collect());
-                typed_ast::TypedExpr::Tuple {
-                    elems: typed_elems,
-                    ty,
+            Expr::ArrayLit { elems, span } => self.infer_array(elems, want, *span),
+            Expr::ArrayRepeat { value, count, span } => {
+                let (elem, len) = match want {
+                    Some(QalaType::Array(elem, len)) => (Some(&**elem), *len),
+                    _ => (None, None),
+                };
+                let value = match elem {
+                    Some(elem) => self.check_expr(value, elem),
+                    None => self.infer(value, None),
+                };
+                let count = self.check_expr(count, &QalaType::I64);
+                let elem = elem.unwrap_or(value.ty()).clone();
+                let len = match (len, &count) {
+                    (Some(_), TypedExpr::Int { value, .. }) => usize::try_from(*value).ok(),
+                    _ => None,
+                };
+                self.guided |= len.is_some();
+                TypedExpr::ArrayRepeat {
+                    value: Box::new(value),
+                    count: Box::new(count),
+                    ty: QalaType::Array(Box::new(elem), len),
                     span: *span,
                 }
             }
-            ast::Expr::ArrayLit { elems, span } => {
-                if elems.is_empty() {
-                    self.errors.push(QalaError::Type {
-                        span: *span,
-                        message: "cannot infer element type of empty array".to_string(),
-                    });
-                    return typed_ast::TypedExpr::ArrayLit {
-                        elems: Vec::new(),
-                        ty: QalaType::Array(Box::new(QalaType::Unknown), Some(0)),
-                        span: *span,
-                    };
+            Expr::StructLit { name, fields, span } => self.infer_struct(name, fields, *span),
+            Expr::FieldAccess { obj, name, span } => {
+                if let Some(of) = self.type_named(obj)
+                    && let Some(TypeDecl::Enum(_)) = self.decl(&of)
+                {
+                    return self.construct(&of, name, &[], *span);
                 }
-                let first = self.infer_expr(&elems[0]);
-                let elem_ty = first.ty().clone();
-                let mut typed_elems = vec![first];
-                for e in &elems[1..] {
-                    let typed = self.check_expr(e, &elem_ty);
-                    typed_elems.push(typed);
-                }
-                let len = typed_elems.len();
-                typed_ast::TypedExpr::ArrayLit {
-                    elems: typed_elems,
-                    ty: QalaType::Array(Box::new(elem_ty), Some(len)),
-                    span: *span,
-                }
-            }
-            ast::Expr::ArrayRepeat { value, count, span } => {
-                let typed_value = self.infer_expr(value);
-                let typed_count = self.check_expr(count, &QalaType::I64);
-                let elem_ty = typed_value.ty().clone();
-                typed_ast::TypedExpr::ArrayRepeat {
-                    value: Box::new(typed_value),
-                    count: Box::new(typed_count),
-                    ty: QalaType::Array(Box::new(elem_ty), None),
-                    span: *span,
-                }
-            }
-            ast::Expr::StructLit { name, fields, span } => {
-                // check_struct_lit handles the field-set comparison.
-                self.check_struct_lit(name, fields, *span)
-            }
-            ast::Expr::FieldAccess { obj, name, span } => {
-                let typed_obj = self.infer_expr(obj);
-                let obj_ty = typed_obj.ty().clone();
-                let field_ty = match &obj_ty {
-                    QalaType::Named(Symbol(s)) => {
-                        if let Some(info) = self.symbols.structs.get(s) {
-                            match info.fields.iter().find(|(fn_, _)| fn_ == name) {
-                                Some((_, t)) => t.clone(),
-                                None => {
-                                    self.errors.push(QalaError::Type {
-                                        span: *span,
-                                        message: format!(
-                                            "no field `{name}` on type `{}`",
-                                            obj_ty.display()
-                                        ),
-                                    });
-                                    QalaType::Unknown
-                                }
-                            }
-                        } else {
-                            self.errors.push(QalaError::Type {
-                                span: *span,
-                                message: format!(
-                                    "no field `{name}` on type `{}`",
-                                    obj_ty.display()
-                                ),
-                            });
-                            QalaType::Unknown
-                        }
-                    }
-                    QalaType::Unknown => QalaType::Unknown,
-                    _ => {
-                        self.errors.push(QalaError::Type {
-                            span: *span,
-                            message: format!("no field `{name}` on type `{}`", obj_ty.display()),
-                        });
+                let obj = self.infer(obj, None);
+                let ty = match self.field(obj.ty(), name) {
+                    Some(ty) => ty,
+                    None => {
+                        self.no_such("field", name, obj.ty(), *span);
                         QalaType::Unknown
                     }
                 };
-                typed_ast::TypedExpr::FieldAccess {
-                    obj: Box::new(typed_obj),
+                TypedExpr::FieldAccess {
+                    obj: Box::new(obj),
                     name: name.clone(),
-                    ty: field_ty,
+                    ty,
                     span: *span,
                 }
             }
-            ast::Expr::MethodCall {
+            Expr::MethodCall {
                 receiver,
                 name,
                 args,
                 span,
-            } => self.check_method_call(receiver, name, args, *span),
-            ast::Expr::Call { callee, args, span } => self.check_call(callee, args, *span),
-            ast::Expr::Index { obj, index, span } => {
-                let typed_obj = self.infer_expr(obj);
-                let typed_index = self.check_expr(index, &QalaType::I64);
-                let elem_ty = match typed_obj.ty() {
+            } => {
+                let args: Vec<&Expr> = args.iter().collect();
+                self.check_method_call(receiver, name, &args, *span)
+            }
+            Expr::Call { callee, args, span } => {
+                let args: Vec<&Expr> = args.iter().collect();
+                self.check_call(callee, &args, want, *span)
+            }
+            Expr::Pipeline { lhs, call, span } => {
+                // `x |> f(a)` is `f(x, a)`.
+                let mut all: Vec<&Expr> = vec![lhs];
+                match &**call {
+                    Expr::Call { callee, args, .. } => {
+                        all.extend(args);
+                        self.check_call(callee, &all, want, *span)
+                    }
+                    Expr::MethodCall {
+                        receiver,
+                        name,
+                        args,
+                        ..
+                    } => {
+                        all.extend(args);
+                        self.check_method_call(receiver, name, &all, *span)
+                    }
+                    callee => self.check_call(callee, &all, want, *span),
+                }
+            }
+            Expr::Index { obj, index, span } => {
+                let obj = self.infer(obj, None);
+                let index = self.check_expr(index, &QalaType::I64);
+                let ty = match obj.ty() {
                     QalaType::Array(elem, _) => (**elem).clone(),
                     QalaType::Unknown => QalaType::Unknown,
                     other => {
-                        self.errors.push(QalaError::Type {
-                            span: *span,
-                            message: format!("cannot index `{}`", other.display()),
-                        });
+                        let message = format!("cannot index `{other}`");
+                        self.type_error(*span, message);
                         QalaType::Unknown
                     }
                 };
-                typed_ast::TypedExpr::Index {
-                    obj: Box::new(typed_obj),
-                    index: Box::new(typed_index),
-                    ty: elem_ty,
-                    span: *span,
-                }
-            }
-            ast::Expr::Try { expr: inner, span } => {
-                let typed_inner = self.infer_expr(inner);
-                let (success_ty, ok_for_fn) = match typed_inner.ty() {
-                    QalaType::Result(ok, _) => ((**ok).clone(), true),
-                    QalaType::Option(t) => ((**t).clone(), true),
-                    QalaType::Unknown => (QalaType::Unknown, true),
-                    _ => {
-                        self.errors.push(QalaError::Type {
-                            span: *span,
-                            message: format!(
-                                "`?` operand must be Result or Option, found `{}`",
-                                typed_inner.ty().display()
-                            ),
-                        });
-                        (QalaType::Unknown, false)
-                    }
-                };
-                // also require the enclosing function's ret_ty to be a
-                // Result/Option. emit one error per the locked policy.
-                if ok_for_fn && let Some(ctx) = &self.fn_ctx {
-                    let ok = matches!(
-                        &ctx.ret_ty,
-                        QalaType::Result(_, _) | QalaType::Option(_) | QalaType::Unknown
-                    );
-                    if !ok {
-                        self.errors.push(QalaError::RedundantQuestionOperator {
-                            span: *span,
-                            message: format!(
-                                "`?` outside a Result-returning or Option-returning function (return type is `{}`); change the return type to `Result<_, _>` or `Option<_>`",
-                                ctx.ret_ty.display()
-                            ),
-                        });
-                    }
-                }
-                typed_ast::TypedExpr::Try {
-                    expr: Box::new(typed_inner),
-                    ty: success_ty,
-                    span: *span,
-                }
-            }
-            ast::Expr::Unary { op, operand, span } => {
-                use ast::UnaryOp;
-                let typed_operand = self.infer_expr(operand);
-                let op_ty = typed_operand.ty().clone();
-                let ty = match op {
-                    UnaryOp::Not => {
-                        if !op_ty.types_match(&QalaType::Bool) {
-                            self.errors.push(QalaError::TypeMismatch {
-                                span: operand.span(),
-                                expected: "bool".to_string(),
-                                found: op_ty.display(),
-                            });
-                        }
-                        QalaType::Bool
-                    }
-                    UnaryOp::Neg => {
-                        if op_ty.types_match(&QalaType::I64) {
-                            QalaType::I64
-                        } else if op_ty.types_match(&QalaType::F64) {
-                            QalaType::F64
-                        } else if matches!(op_ty, QalaType::Unknown) {
-                            QalaType::Unknown
-                        } else {
-                            self.errors.push(QalaError::TypeMismatch {
-                                span: operand.span(),
-                                expected: "i64 or f64".to_string(),
-                                found: op_ty.display(),
-                            });
-                            QalaType::Unknown
-                        }
-                    }
-                };
-                typed_ast::TypedExpr::Unary {
-                    op: op.clone(),
-                    operand: Box::new(typed_operand),
+                TypedExpr::Index {
+                    obj: Box::new(obj),
+                    index: Box::new(index),
                     ty,
                     span: *span,
                 }
             }
-            ast::Expr::Binary { op, lhs, rhs, span } => self.check_binary(op, lhs, rhs, *span),
-            ast::Expr::Range {
+            Expr::Try { expr, span } => self.infer_try(expr, *span),
+            Expr::Unary { op, operand, span } => {
+                let (operand, ty) = match op {
+                    UnaryOp::Not => (self.check_expr(operand, &QalaType::Bool), QalaType::Bool),
+                    UnaryOp::Neg => {
+                        let operand = self.infer(operand, None);
+                        let ty = match operand.ty() {
+                            ty @ (QalaType::I64 | QalaType::F64 | QalaType::Never) => ty.clone(),
+                            other => {
+                                let other = other.clone();
+                                self.mismatch(operand.span(), "i64 or f64", &other);
+                                QalaType::Unknown
+                            }
+                        };
+                        (operand, ty)
+                    }
+                };
+                TypedExpr::Unary {
+                    op: op.clone(),
+                    operand: Box::new(operand),
+                    ty,
+                    span: *span,
+                }
+            }
+            Expr::Binary { op, lhs, rhs, span } => self.infer_binary(op, lhs, rhs, *span),
+            Expr::Range {
                 start,
                 end,
                 inclusive,
                 span,
             } => {
-                let typed_start = start.as_ref().map(|e| self.check_expr(e, &QalaType::I64));
-                let typed_end = end.as_ref().map(|e| self.check_expr(e, &QalaType::I64));
-                // ranges iterate as `[i64]` so for-loops bind the element to i64.
-                typed_ast::TypedExpr::Range {
-                    start: typed_start.map(Box::new),
-                    end: typed_end.map(Box::new),
+                let mut bound = |e: &Option<Box<Expr>>| match e {
+                    Some(e) => self.check_expr(e, &QalaType::I64),
+                    None => {
+                        self.type_error(*span, "a range needs a start and an end");
+                        TypedExpr::Int {
+                            value: 0,
+                            ty: QalaType::Unknown,
+                            span: *span,
+                        }
+                    }
+                };
+                TypedExpr::Range {
+                    start: Box::new(bound(start)),
+                    end: Box::new(bound(end)),
                     inclusive: *inclusive,
                     ty: QalaType::Array(Box::new(QalaType::I64), None),
                     span: *span,
                 }
             }
-            ast::Expr::Pipeline { lhs, call, span } => {
-                // type as if the lhs were prepended to the call's arg list.
-                // implementation: infer lhs, then build a virtual call AST
-                // node and recurse. but we want to keep the typed Pipeline
-                // node faithful, so we manually re-implement the lookup.
-                let typed_lhs = self.infer_expr(lhs);
-                let lhs_ty = typed_lhs.ty().clone();
-                // resolve the call target: either Call{callee: Ident, args}
-                // or Ident (zero-extra-args).
-                let (typed_call, result_ty) = self.check_pipeline_call(call, &lhs_ty);
-                typed_ast::TypedExpr::Pipeline {
-                    lhs: Box::new(typed_lhs),
-                    call: Box::new(typed_call),
-                    ty: result_ty,
+            Expr::Comptime { body, span } => {
+                // it runs before the program does: no locals, no function to
+                // return from, and its calls are the compiler's to make.
+                let calls = std::mem::take(&mut self.calls);
+                let loops = std::mem::take(&mut self.loops);
+                let scopes = std::mem::take(&mut self.scopes);
+                let hidden = std::mem::replace(&mut self.out_of_reach, scopes);
+                let place = std::mem::replace(&mut self.place, Place::Comptime);
+                let body = self.infer(body, want);
+                self.place = place;
+                self.scopes = std::mem::replace(&mut self.out_of_reach, hidden);
+                self.loops = loops;
+                let made = std::mem::replace(&mut self.calls, calls);
+                self.at_compile_time.extend(made);
+                use QalaType::*;
+                if !matches!(body.ty(), I64 | F64 | Bool | Byte | Str | Void | Unknown) {
+                    self.errors.push(QalaError::ComptimeResultNotConstable {
+                        span: *span,
+                        type_name: body.ty().display(),
+                    });
+                }
+                TypedExpr::Comptime {
+                    ty: body.ty().clone(),
+                    body: Box::new(body),
                     span: *span,
                 }
             }
-            ast::Expr::Comptime { body, span } => {
-                let typed_body = self.infer_expr(body);
-                let ty = typed_body.ty().clone();
-                typed_ast::TypedExpr::Comptime {
-                    body: Box::new(typed_body),
-                    ty,
+            Expr::Block { block, span } => {
+                let block = self.check_block(block, want);
+                TypedExpr::Block {
+                    ty: block.ty.clone(),
+                    block,
                     span: *span,
                 }
             }
-            ast::Expr::Block { block, span } => {
-                let typed_block = self.check_block(block, None);
-                let ty = typed_block.ty.clone();
-                typed_ast::TypedExpr::Block {
-                    block: typed_block,
-                    ty,
-                    span: *span,
-                }
-            }
-            ast::Expr::Match {
+            Expr::Match {
                 scrutinee,
                 arms,
                 span,
-            } => self.check_match(scrutinee, arms, *span),
-            ast::Expr::OrElse {
-                expr: e,
+            } => self.check_match(scrutinee, arms, want, *span),
+            Expr::OrElse {
+                expr,
                 fallback,
                 span,
             } => {
-                let typed_e = self.infer_expr(e);
-                let success_ty = match typed_e.ty() {
-                    QalaType::Result(ok, _) => (**ok).clone(),
-                    QalaType::Option(t) => (**t).clone(),
+                let expr = self.infer(expr, None);
+                let success = match expr.ty() {
+                    QalaType::Result(held, _) | QalaType::Option(held) => (**held).clone(),
                     QalaType::Unknown => QalaType::Unknown,
                     other => {
-                        self.errors.push(QalaError::Type {
-                            span: e.span(),
-                            message: format!(
-                                "`or` left operand must be Result or Option, found `{}`",
-                                other.display()
-                            ),
-                        });
+                        let message =
+                            format!("`or` left operand must be Result or Option, found `{other}`");
+                        self.type_error(expr.span(), message);
                         QalaType::Unknown
                     }
                 };
-                let typed_fallback = self.check_expr(fallback, &success_ty);
-                typed_ast::TypedExpr::OrElse {
-                    expr: Box::new(typed_e),
-                    fallback: Box::new(typed_fallback),
-                    ty: success_ty,
+                let (fallback, ty) = match want {
+                    Some(want) => {
+                        self.require(&success, want, expr.span());
+                        (self.check_expr(fallback, want), want.clone())
+                    }
+                    None => {
+                        let fallback = self.infer(fallback, None);
+                        let ty = self.merge(Some(success), fallback.ty(), fallback.span());
+                        (fallback, ty)
+                    }
+                };
+                TypedExpr::OrElse {
+                    expr: Box::new(expr),
+                    fallback: Box::new(fallback),
+                    ty,
                     span: *span,
                 }
             }
-            ast::Expr::Interpolation { parts, span } => {
-                let typed_parts: Vec<typed_ast::TypedInterpPart> = parts
+            Expr::Interpolation { parts, span } => TypedExpr::Interpolation {
+                parts: parts
                     .iter()
                     .map(|p| match p {
-                        ast::InterpPart::Literal(s) => {
-                            typed_ast::TypedInterpPart::Literal(s.clone())
-                        }
-                        ast::InterpPart::Expr(e) => {
-                            typed_ast::TypedInterpPart::Expr(self.infer_expr(e))
-                        }
+                        ast::InterpPart::Literal(s) => TypedInterpPart::Literal(s.clone()),
+                        ast::InterpPart::Expr(e) => TypedInterpPart::Expr(self.infer(e, None)),
                     })
-                    .collect();
-                typed_ast::TypedExpr::Interpolation {
-                    parts: typed_parts,
-                    ty: QalaType::Str,
-                    span: *span,
-                }
-            }
-        }
-    }
-
-    /// check an expression against an expected type, emitting `TypeMismatch`
-    /// when they disagree. unknown-poison is a wildcard, so a chain of
-    /// expressions after the first error does not cascade.
-    fn check_expr(&mut self, expr: &ast::Expr, expected: &QalaType) -> typed_ast::TypedExpr {
-        let typed = self.infer_expr(expr);
-        if !typed.ty().types_match(expected) {
-            self.errors.push(QalaError::TypeMismatch {
-                span: typed.span(),
-                expected: expected.display(),
-                found: typed.ty().display(),
-            });
-        }
-        typed
-    }
-
-    /// type-check a struct literal: look up the struct, check declared and
-    /// provided field sets match (missing fields named in one error, excess
-    /// fields named individually), check each provided value against the
-    /// declared field type.
-    fn check_struct_lit(
-        &mut self,
-        name: &str,
-        fields: &[ast::FieldInit],
-        span: Span,
-    ) -> typed_ast::TypedExpr {
-        // capture declared fields as (name, type) so we can iterate without
-        // re-borrowing self.
-        let declared: Option<Vec<(String, QalaType)>> =
-            self.symbols.structs.get(name).map(|s| s.fields.clone());
-        let Some(declared) = declared else {
-            self.errors.push(QalaError::UndefinedName {
-                span,
-                name: name.to_string(),
-            });
-            return typed_ast::TypedExpr::StructLit {
-                name: name.to_string(),
-                fields: Vec::new(),
-                ty: QalaType::Unknown,
-                span,
-            };
-        };
-        let mut typed_fields: Vec<typed_ast::TypedFieldInit> = Vec::new();
-        // missing-field detection.
-        let provided_names: BTreeSet<String> = fields.iter().map(|f| f.name.clone()).collect();
-        let missing: Vec<String> = declared
-            .iter()
-            .filter(|(dn, _)| !provided_names.contains(dn))
-            .map(|(dn, _)| dn.clone())
-            .collect();
-        if !missing.is_empty() {
-            self.errors.push(QalaError::Type {
-                span,
-                message: format!(
-                    "missing field(s) in struct literal `{name}`: {}",
-                    missing.join(", ")
-                ),
-            });
-        }
-        for fi in fields {
-            let decl_ty: Option<QalaType> = declared
-                .iter()
-                .find(|(dn, _)| dn == &fi.name)
-                .map(|(_, t)| t.clone());
-            match decl_ty {
-                Some(t) => {
-                    let typed_value = self.check_expr(&fi.value, &t);
-                    typed_fields.push(typed_ast::TypedFieldInit {
-                        name: fi.name.clone(),
-                        value: typed_value,
-                        span: fi.span,
-                    });
-                }
-                None => {
-                    self.errors.push(QalaError::Type {
-                        span: fi.span,
-                        message: format!("no field `{}` on struct `{name}`", fi.name),
-                    });
-                    // still type the value so cascading errors don't fire.
-                    let typed_value = self.infer_expr(&fi.value);
-                    typed_fields.push(typed_ast::TypedFieldInit {
-                        name: fi.name.clone(),
-                        value: typed_value,
-                        span: fi.span,
-                    });
-                }
-            }
-        }
-        typed_ast::TypedExpr::StructLit {
-            name: name.to_string(),
-            fields: typed_fields,
-            ty: QalaType::Named(Symbol(name.to_string())),
-            span,
-        }
-    }
-
-    /// type-check a method call. resolves the method via the symbol table's
-    /// `FnKey { type_name: Some(receiver_type_name), name }` first, then
-    /// falls back to the stdlib table (e.g. `FileHandle.read_all`).
-    fn check_method_call(
-        &mut self,
-        receiver: &ast::Expr,
-        name: &str,
-        args: &[ast::Expr],
-        span: Span,
-    ) -> typed_ast::TypedExpr {
-        let typed_receiver = self.infer_expr(receiver);
-        let receiver_ty = typed_receiver.ty().clone();
-        // resolve method signature: user method via FnKey, else stdlib.
-        let resolved: Option<(Vec<QalaType>, QalaType, FnKey)> = (|| {
-            // user fn T.method
-            let type_name = match &receiver_ty {
-                QalaType::Named(Symbol(s)) => Some(s.clone()),
-                QalaType::FileHandle => Some("FileHandle".to_string()),
-                _ => None,
-            };
-            if let Some(tn) = type_name {
-                let key = FnKey {
-                    type_name: Some(tn.clone()),
-                    name: name.to_string(),
-                };
-                if let Some(info) = self.symbols.fns.get(&key) {
-                    // params after self.
-                    let params: Vec<QalaType> = info
-                        .params
-                        .iter()
-                        .skip(
-                            if info
-                                .params
-                                .first()
-                                .map(|(n, _, _)| n == "self")
-                                .unwrap_or(false)
-                            {
-                                1
-                            } else {
-                                0
-                            },
-                        )
-                        .map(|(_, t, _)| t.clone())
-                        .collect();
-                    return Some((params, info.ret_ty.clone(), key));
-                }
-                // stdlib?
-                for entry in stdlib_signatures().iter() {
-                    if entry.type_name.as_deref() == Some(tn.as_str()) && entry.name == name {
-                        let params: Vec<QalaType> = entry.params.clone();
-                        return Some((
-                            params,
-                            entry.ret_ty.clone(),
-                            FnKey {
-                                type_name: Some(tn.clone()),
-                                name: name.to_string(),
-                            },
-                        ));
-                    }
-                }
-            }
-            None
-        })();
-        let (params, ret_ty) = match resolved {
-            Some((p, r, key)) => {
-                // record for pass 3's effect resolution.
-                if let Some(ctx) = &mut self.fn_ctx {
-                    ctx.called_fns.push(key.clone());
-                    if ctx.annotated_effect.is_some() {
-                        ctx.callsites_to_check.push(EffectViolationCandidate {
-                            caller_key: FnKey {
-                                type_name: ctx.type_name.clone(),
-                                name: ctx.name.clone(),
-                            },
-                            callee_key: key,
-                            call_span: span,
-                        });
-                    }
-                }
-                (p, r)
-            }
-            None => {
-                if !matches!(receiver_ty, QalaType::Unknown) {
-                    self.errors.push(QalaError::Type {
-                        span,
-                        message: format!("no method `{name}` on type `{}`", receiver_ty.display()),
-                    });
-                }
-                (Vec::new(), QalaType::Unknown)
-            }
-        };
-        let typed_args: Vec<typed_ast::TypedExpr> = if params.is_empty() && args.is_empty() {
-            Vec::new()
-        } else {
-            args.iter()
-                .enumerate()
-                .map(|(i, a)| {
-                    if i < params.len() {
-                        self.check_expr(a, &params[i])
-                    } else {
-                        self.infer_expr(a)
-                    }
-                })
-                .collect()
-        };
-        if args.len() != params.len()
-            && !matches!(receiver_ty, QalaType::Unknown)
-            && !ret_ty.types_match(&QalaType::Unknown)
-        {
-            // arity mismatch -- emit a generic Type error.
-            self.errors.push(QalaError::Type {
-                span,
-                message: format!(
-                    "method `{name}` expects {} argument(s), found {}",
-                    params.len(),
-                    args.len()
-                ),
-            });
-        }
-        typed_ast::TypedExpr::MethodCall {
-            receiver: Box::new(typed_receiver),
-            name: name.to_string(),
-            args: typed_args,
-            ty: ret_ty,
-            span,
-        }
-    }
-
-    /// type-check a plain call expression `callee(args)`. handles built-in
-    /// constructors `Ok`/`Err`/`Some`/`None`, user-defined free functions,
-    /// stdlib free functions (including the generic ones), and identifier
-    /// callees in general.
-    fn check_call(
-        &mut self,
-        callee: &ast::Expr,
-        args: &[ast::Expr],
-        span: Span,
-    ) -> typed_ast::TypedExpr {
-        // special-case the built-in constructor names appearing in callee
-        // position as a bare ident.
-        if let ast::Expr::Ident { name, .. } = callee {
-            if let Some(ctor_ty) = self.try_builtin_constructor(name, args, span) {
-                let typed_callee = typed_ast::TypedExpr::Ident {
-                    name: name.clone(),
-                    ty: QalaType::Function {
-                        params: Vec::new(),
-                        returns: Box::new(ctor_ty.0.clone()),
-                    },
-                    span: callee.span(),
-                };
-                return typed_ast::TypedExpr::Call {
-                    callee: Box::new(typed_callee),
-                    args: ctor_ty.1,
-                    ty: ctor_ty.0,
-                    span,
-                };
-            }
-            // enum variant constructor: `Circle(5.0)` where `Circle` is a
-            // variant of some enum.
-            if let Some((enum_name, fields)) = self.find_enum_variant(name) {
-                let typed_args: Vec<typed_ast::TypedExpr> = args
-                    .iter()
-                    .enumerate()
-                    .map(|(i, a)| {
-                        if i < fields.len() {
-                            self.check_expr(a, &fields[i])
-                        } else {
-                            self.infer_expr(a)
-                        }
-                    })
-                    .collect();
-                if args.len() != fields.len() {
-                    self.errors.push(QalaError::Type {
-                        span,
-                        message: format!(
-                            "variant `{name}` of `{enum_name}` expects {} argument(s), found {}",
-                            fields.len(),
-                            args.len()
-                        ),
-                    });
-                }
-                let typed_callee = typed_ast::TypedExpr::Ident {
-                    name: name.clone(),
-                    ty: QalaType::Function {
-                        params: fields.clone(),
-                        returns: Box::new(QalaType::Named(Symbol(enum_name.clone()))),
-                    },
-                    span: callee.span(),
-                };
-                return typed_ast::TypedExpr::Call {
-                    callee: Box::new(typed_callee),
-                    args: typed_args,
-                    ty: QalaType::Named(Symbol(enum_name)),
-                    span,
-                };
-            }
-            // user-defined free fn, or stdlib free fn (incl. virtual generics).
-            if let Some((params, ret_ty, is_generic, name_clone, callee_key)) =
-                self.resolve_free_callable(name)
-            {
-                // record for pass 3.
-                if let Some(ctx) = &mut self.fn_ctx {
-                    ctx.called_fns.push(callee_key.clone());
-                    if ctx.annotated_effect.is_some() {
-                        ctx.callsites_to_check.push(EffectViolationCandidate {
-                            caller_key: FnKey {
-                                type_name: ctx.type_name.clone(),
-                                name: ctx.name.clone(),
-                            },
-                            callee_key,
-                            call_span: span,
-                        });
-                    }
-                }
-                let typed_callee = typed_ast::TypedExpr::Ident {
-                    name: name_clone.clone(),
-                    ty: QalaType::Function {
-                        params: params.clone(),
-                        returns: Box::new(ret_ty.clone()),
-                    },
-                    span: callee.span(),
-                };
-                let typed_args = self.check_call_args(args, &params, is_generic, &name_clone, span);
-                // abs only accepts i64 or f64; the generic param placeholder lets
-                // non-numeric types through check_call_args, so we guard here.
-                if name_clone == "abs"
-                    && let Some(arg0) = typed_args.first()
-                {
-                    let arg_ty = arg0.ty();
-                    if !matches!(arg_ty, QalaType::I64 | QalaType::F64 | QalaType::Unknown) {
-                        self.errors.push(QalaError::TypeMismatch {
-                            span,
-                            expected: "i64 or f64".to_string(),
-                            found: arg_ty.display(),
-                        });
-                    }
-                }
-                let result_ty = self.resolve_generic_return_ty(&name_clone, &ret_ty, &typed_args);
-                return typed_ast::TypedExpr::Call {
-                    callee: Box::new(typed_callee),
-                    args: typed_args,
-                    ty: result_ty,
-                    span,
-                };
-            }
-            // unresolved free name in callee position.
-            self.errors.push(QalaError::UndefinedName {
-                span: callee.span(),
-                name: name.clone(),
-            });
-            let typed_callee = typed_ast::TypedExpr::Ident {
-                name: name.clone(),
-                ty: QalaType::Unknown,
-                span: callee.span(),
-            };
-            let typed_args: Vec<typed_ast::TypedExpr> =
-                args.iter().map(|a| self.infer_expr(a)).collect();
-            return typed_ast::TypedExpr::Call {
-                callee: Box::new(typed_callee),
-                args: typed_args,
-                ty: QalaType::Unknown,
-                span,
-            };
-        }
-        // non-identifier callee (rare in v1): infer it and treat its type as
-        // a function shape.
-        let typed_callee = self.infer_expr(callee);
-        let (params, ret_ty) = match typed_callee.ty() {
-            QalaType::Function { params, returns } => (params.clone(), (**returns).clone()),
-            _ => {
-                self.errors.push(QalaError::Type {
-                    span,
-                    message: format!(
-                        "cannot call value of type `{}`",
-                        typed_callee.ty().display()
-                    ),
-                });
-                (Vec::new(), QalaType::Unknown)
-            }
-        };
-        let typed_args: Vec<typed_ast::TypedExpr> = args
-            .iter()
-            .enumerate()
-            .map(|(i, a)| {
-                if i < params.len() {
-                    self.check_expr(a, &params[i])
-                } else {
-                    self.infer_expr(a)
-                }
-            })
-            .collect();
-        typed_ast::TypedExpr::Call {
-            callee: Box::new(typed_callee),
-            args: typed_args,
-            ty: ret_ty,
-            span,
-        }
-    }
-
-    /// helper: check a call's args against a parameter list. for generic
-    /// virtual stdlib calls (`len<T>(coll: [T]) -> i64`) the typechecker
-    /// accepts any matching concrete instantiation -- it infers each arg
-    /// and applies a loose check.
-    fn check_call_args(
-        &mut self,
-        args: &[ast::Expr],
-        params: &[QalaType],
-        is_generic: bool,
-        name: &str,
-        call_span: Span,
-    ) -> Vec<typed_ast::TypedExpr> {
-        if args.len() != params.len() {
-            // emit one arity error, then infer args.
-            // skip arity check when the generic flag is set AND the
-            // signature was a placeholder (params.len() may be sentinel).
-            if !is_generic {
-                self.errors.push(QalaError::Type {
-                    span: call_span,
-                    message: format!(
-                        "function `{name}` expects {} argument(s), found {}",
-                        params.len(),
-                        args.len()
-                    ),
-                });
-            }
-        }
-        args.iter()
-            .enumerate()
-            .map(|(i, a)| {
-                if !is_generic && i < params.len() {
-                    self.check_expr(a, &params[i])
-                } else {
-                    self.infer_expr(a)
-                }
-            })
-            .collect()
-    }
-
-    /// helper: compute the result type of a stdlib generic call once its
-    /// args are typed. for non-generic functions, returns the declared
-    /// `ret_ty` unchanged. handles `len`, `push`, `pop`, `type_of`, `map`,
-    /// `filter`, `reduce`.
-    fn resolve_generic_return_ty(
-        &self,
-        name: &str,
-        ret_ty: &QalaType,
-        typed_args: &[typed_ast::TypedExpr],
-    ) -> QalaType {
-        match name {
-            "len" => QalaType::I64,
-            "push" => QalaType::Void,
-            // abs mirrors its input type for i64/f64; non-numeric args are
-            // rejected upstream in check_call, so Unknown (poison) propagates
-            // here when the arg type is neither I64 nor F64.
-            "abs" => match typed_args.first().map(|a| a.ty()) {
-                Some(QalaType::I64) => QalaType::I64,
-                Some(QalaType::F64) => QalaType::F64,
-                _ => QalaType::Unknown,
+                    .collect(),
+                ty: QalaType::Str,
+                span: *span,
             },
-            "pop" => {
-                // pop returns Option<T> where T is the element type of arg 0.
-                if let Some(arg0) = typed_args.first()
-                    && let QalaType::Array(elem, _) = arg0.ty()
-                {
-                    return QalaType::Option(elem.clone());
-                }
-                QalaType::Option(Box::new(QalaType::Unknown))
-            }
-            "type_of" => QalaType::Str,
-            "map" => {
-                // map(coll: [T], f: fn(T) -> U) -> [U]
-                let u = typed_args.get(1).and_then(|f| match f.ty() {
-                    QalaType::Function { returns, .. } => Some((**returns).clone()),
-                    _ => None,
-                });
-                QalaType::Array(Box::new(u.unwrap_or(QalaType::Unknown)), None)
-            }
-            "filter" => {
-                // filter(coll: [T], pred: fn(T) -> bool) -> [T]
-                if let Some(arg0) = typed_args.first() {
-                    return arg0.ty().clone();
-                }
-                QalaType::Array(Box::new(QalaType::Unknown), None)
-            }
-            "reduce" => {
-                // reduce(coll: [T], init: U, f: fn(U, T) -> U) -> U
-                if let Some(arg1) = typed_args.get(1) {
-                    return arg1.ty().clone();
-                }
-                QalaType::Unknown
-            }
-            _ => ret_ty.clone(),
         }
     }
 
-    /// helper: find the enum that contains a variant with the given name,
-    /// returning the enum name and the variant's field types. on a miss,
-    /// returns `None`. linear search over enums; deterministic via
-    /// declaration order.
-    fn find_enum_variant(&self, variant_name: &str) -> Option<(String, Vec<QalaType>)> {
-        for (enum_name, info) in &self.symbols.enums {
-            for (vname, fields) in &info.variants {
-                if vname == variant_name {
-                    return Some((enum_name.clone(), fields.clone()));
-                }
-            }
-        }
-        None
-    }
+    // ---- names -------------------------------------------------------------
 
-    /// helper: resolve a callable name (user fn, then stdlib). returns
-    /// `(param-types, ret-ty, is-generic, name, key)`.
-    #[allow(clippy::type_complexity)]
-    fn resolve_free_callable(
-        &self,
-        name: &str,
-    ) -> Option<(Vec<QalaType>, QalaType, bool, String, FnKey)> {
-        let key = FnKey {
-            type_name: None,
+    /// a name by itself. a local wins over a function, the program's functions
+    /// win over the built-in ones, and variants come last.
+    fn infer_name(&mut self, name: &str, want: Option<&QalaType>, span: Span) -> TypedExpr {
+        if let Some(ty) = self.local(name) {
+            return TypedExpr::Local {
+                name: name.to_string(),
+                ty,
+                span,
+            };
+        }
+        let key = free(name);
+        if let Some(signature) = self.fns.get(&key) {
+            let ty = QalaType::Function {
+                params: signature.params.iter().map(|p| p.ty.clone()).collect(),
+                returns: Box::new(signature.returns.clone()),
+                effect: Latent::function(key.clone()),
+            };
+            return TypedExpr::Function { key, ty, span };
+        }
+        if let Some((_, builtin)) = stdlib::find(name) {
+            let ty = match fixed_types(name) {
+                Some((params, returns)) => QalaType::Function {
+                    params,
+                    returns: Box::new(returns),
+                    effect: Latent::known(builtin.effect),
+                },
+                None => {
+                    self.type_error(
+                        span,
+                        format!("`{name}` works on more than one type, so it can only be called. write a function that calls it, and use that"),
+                    );
+                    QalaType::Unknown
+                }
+            };
+            return TypedExpr::Function { key, ty, span };
+        }
+        if is_builtin_variant(name) {
+            return self.construct_builtin(name, &[], want, span);
+        }
+        if let Some(owner) = self.owner_of(name, want, span) {
+            return self.construct(&owner, name, &[], span);
+        }
+        self.undefined(name, span);
+        TypedExpr::Local {
             name: name.to_string(),
-        };
-        if let Some(info) = self.symbols.fns.get(&key) {
-            let params: Vec<QalaType> = info.params.iter().map(|(_, t, _)| t.clone()).collect();
-            return Some((params, info.ret_ty.clone(), false, name.to_string(), key));
+            ty: QalaType::Unknown,
+            span,
         }
-        for entry in stdlib_signatures().iter() {
-            if entry.type_name.is_none() && entry.name == name {
-                return Some((
-                    entry.params.clone(),
-                    entry.ret_ty.clone(),
-                    entry.is_generic,
-                    name.to_string(),
-                    FnKey {
-                        type_name: None,
-                        name: name.to_string(),
-                    },
-                ));
-            }
-        }
-        None
     }
 
-    /// type-check the built-in constructors Ok/Err/Some/None when seen in
-    /// a call-position bare-ident shape. returns the (result-type, typed-args)
-    /// tuple on a hit, None otherwise.
-    fn try_builtin_constructor(
-        &mut self,
-        name: &str,
-        args: &[ast::Expr],
-        span: Span,
-    ) -> Option<(QalaType, Vec<typed_ast::TypedExpr>)> {
-        match name {
-            "Ok" => {
-                if args.len() != 1 {
-                    self.errors.push(QalaError::Type {
-                        span,
-                        message: format!("`Ok` expects 1 argument, found {}", args.len()),
-                    });
-                    let typed_args: Vec<_> = args.iter().map(|a| self.infer_expr(a)).collect();
-                    return Some((
-                        QalaType::Result(Box::new(QalaType::Unknown), Box::new(QalaType::Unknown)),
-                        typed_args,
-                    ));
-                }
-                let typed_arg = self.infer_expr(&args[0]);
-                let ok_ty = typed_arg.ty().clone();
-                Some((
-                    QalaType::Result(Box::new(ok_ty), Box::new(QalaType::Unknown)),
-                    vec![typed_arg],
-                ))
-            }
-            "Err" => {
-                if args.len() != 1 {
-                    self.errors.push(QalaError::Type {
-                        span,
-                        message: format!("`Err` expects 1 argument, found {}", args.len()),
-                    });
-                    let typed_args: Vec<_> = args.iter().map(|a| self.infer_expr(a)).collect();
-                    return Some((
-                        QalaType::Result(Box::new(QalaType::Unknown), Box::new(QalaType::Unknown)),
-                        typed_args,
-                    ));
-                }
-                let typed_arg = self.infer_expr(&args[0]);
-                let err_ty = typed_arg.ty().clone();
-                Some((
-                    QalaType::Result(Box::new(QalaType::Unknown), Box::new(err_ty)),
-                    vec![typed_arg],
-                ))
-            }
-            "Some" => {
-                if args.len() != 1 {
-                    self.errors.push(QalaError::Type {
-                        span,
-                        message: format!("`Some` expects 1 argument, found {}", args.len()),
-                    });
-                    let typed_args: Vec<_> = args.iter().map(|a| self.infer_expr(a)).collect();
-                    return Some((QalaType::Option(Box::new(QalaType::Unknown)), typed_args));
-                }
-                let typed_arg = self.infer_expr(&args[0]);
-                let inner = typed_arg.ty().clone();
-                Some((QalaType::Option(Box::new(inner)), vec![typed_arg]))
-            }
-            "None" => {
-                if !args.is_empty() {
-                    self.errors.push(QalaError::Type {
-                        span,
-                        message: format!("`None` expects 0 arguments, found {}", args.len()),
-                    });
-                }
-                let typed_args: Vec<_> = args.iter().map(|a| self.infer_expr(a)).collect();
-                Some((QalaType::Option(Box::new(QalaType::Unknown)), typed_args))
+    /// a local's type, if there is one with this name. it counts as used now.
+    fn local(&mut self, name: &str) -> Option<QalaType> {
+        self.scopes.iter_mut().rev().find_map(|scope| {
+            scope.get_mut(name).map(|local| {
+                local.used = true;
+                local.ty.clone()
+            })
+        })
+    }
+
+    fn undefined(&mut self, name: &str, span: Span) {
+        if self
+            .out_of_reach
+            .iter()
+            .any(|scope| scope.contains_key(name))
+        {
+            self.type_error(
+                span,
+                format!(
+                    "`{name}` only gets its value when the program runs, so `comptime` can't use it"
+                ),
+            );
+        } else {
+            self.errors.push(QalaError::UndefinedName {
+                span,
+                name: name.to_string(),
+            });
+        }
+    }
+
+    fn decl(&self, name: &str) -> Option<&TypeDecl> {
+        self.types.get(name).map(|info| &info.decl)
+    }
+
+    /// `Shape` in `Shape.Circle(1.0)`: a type's name where a value could be.
+    fn type_named(&self, expr: &Expr) -> Option<String> {
+        match expr {
+            Expr::Ident { name, .. }
+                if self.types.contains_key(name)
+                    && !self.scopes.iter().any(|scope| scope.contains_key(name)) =>
+            {
+                Some(name.clone())
             }
             _ => None,
         }
     }
 
-    /// type a binary expression. arithmetic ops produce the operand type
-    /// (with `str + str = str` as the special-case); comparison and
-    /// equality produce bool; logical ops require bool operands.
-    fn check_binary(
-        &mut self,
-        op: &ast::BinOp,
-        lhs: &ast::Expr,
-        rhs: &ast::Expr,
-        span: Span,
-    ) -> typed_ast::TypedExpr {
-        use ast::BinOp;
-        let typed_lhs = self.infer_expr(lhs);
-        let typed_rhs = self.infer_expr(rhs);
-        let lty = typed_lhs.ty().clone();
-        let rty = typed_rhs.ty().clone();
-        let result_ty = match op {
-            BinOp::Add => {
-                // str + str = str (concatenation).
-                if lty.types_match(&QalaType::Str) && rty.types_match(&QalaType::Str) {
-                    QalaType::Str
-                } else if lty.types_match(&rty)
-                    && (lty.types_match(&QalaType::I64) || lty.types_match(&QalaType::F64))
-                {
-                    lty.clone()
-                } else if matches!(lty, QalaType::Unknown) || matches!(rty, QalaType::Unknown) {
-                    QalaType::Unknown
-                } else {
-                    self.errors.push(QalaError::TypeMismatch {
-                        span,
-                        expected: lty.display(),
-                        found: rty.display(),
-                    });
-                    QalaType::Unknown
-                }
-            }
-            BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
-                if lty.types_match(&rty)
-                    && (lty.types_match(&QalaType::I64) || lty.types_match(&QalaType::F64))
-                {
-                    lty.clone()
-                } else if matches!(lty, QalaType::Unknown) || matches!(rty, QalaType::Unknown) {
-                    QalaType::Unknown
-                } else {
-                    self.errors.push(QalaError::TypeMismatch {
-                        span,
-                        expected: lty.display(),
-                        found: rty.display(),
-                    });
-                    QalaType::Unknown
-                }
-            }
-            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                if !lty.types_match(&rty) {
-                    self.errors.push(QalaError::TypeMismatch {
-                        span,
-                        expected: lty.display(),
-                        found: rty.display(),
-                    });
-                }
-                QalaType::Bool
-            }
-            BinOp::Eq | BinOp::Ne => {
-                if !lty.types_match(&rty) {
-                    self.errors.push(QalaError::TypeMismatch {
-                        span,
-                        expected: lty.display(),
-                        found: rty.display(),
-                    });
-                }
-                QalaType::Bool
-            }
-            BinOp::And | BinOp::Or => {
-                if !lty.types_match(&QalaType::Bool) {
-                    self.errors.push(QalaError::TypeMismatch {
-                        span: lhs.span(),
-                        expected: "bool".to_string(),
-                        found: lty.display(),
-                    });
-                }
-                if !rty.types_match(&QalaType::Bool) {
-                    self.errors.push(QalaError::TypeMismatch {
-                        span: rhs.span(),
-                        expected: "bool".to_string(),
-                        found: rty.display(),
-                    });
-                }
-                QalaType::Bool
-            }
-        };
-        typed_ast::TypedExpr::Binary {
-            op: op.clone(),
-            lhs: Box::new(typed_lhs),
-            rhs: Box::new(typed_rhs),
-            ty: result_ty,
-            span,
-        }
+    /// the enums with a variant of this name, in alphabetical order.
+    fn enums_with(&self, variant: &str) -> Vec<String> {
+        self.types
+            .iter()
+            .filter(|(_, info)| match &info.decl {
+                TypeDecl::Enum(variants) => variants.iter().any(|(name, _)| name == variant),
+                _ => false,
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 
-    /// resolve a pipeline `lhs |> call` -- the call is either an Ident
-    /// (zero extra args) or a Call (1+ extra args). type as if `lhs` were
-    /// the first arg of the resolved function. returns (typed call, result-ty).
-    fn check_pipeline_call(
-        &mut self,
-        call: &ast::Expr,
-        lhs_ty: &QalaType,
-    ) -> (typed_ast::TypedExpr, QalaType) {
-        // build the virtual argument list = [lhs_ty] + extra arg types,
-        // and look up the call target's signature.
-        match call {
-            ast::Expr::Ident { name, span } => {
-                // zero extra args: signature expects 1 param matching lhs_ty.
-                if let Some((params, ret_ty, is_generic, name_clone, key)) =
-                    self.resolve_free_callable(name)
-                {
-                    if let Some(ctx) = &mut self.fn_ctx {
-                        ctx.called_fns.push(key.clone());
-                        if ctx.annotated_effect.is_some() {
-                            ctx.callsites_to_check.push(EffectViolationCandidate {
-                                caller_key: FnKey {
-                                    type_name: ctx.type_name.clone(),
-                                    name: ctx.name.clone(),
-                                },
-                                callee_key: key,
-                                call_span: *span,
-                            });
-                        }
-                    }
-                    // check param 0 against lhs_ty (when not generic).
-                    if !is_generic && !params.is_empty() && !lhs_ty.types_match(&params[0]) {
-                        self.errors.push(QalaError::TypeMismatch {
-                            span: *span,
-                            expected: params[0].display(),
-                            found: lhs_ty.display(),
-                        });
-                    }
-                    // result type: generic-aware.
-                    let typed_call = typed_ast::TypedExpr::Ident {
-                        name: name_clone.clone(),
-                        ty: QalaType::Function {
-                            params: params.clone(),
-                            returns: Box::new(ret_ty.clone()),
-                        },
-                        span: *span,
-                    };
-                    return (typed_call, ret_ty);
-                }
-                // unresolved.
-                self.errors.push(QalaError::UndefinedName {
-                    span: *span,
-                    name: name.clone(),
-                });
-                (
-                    typed_ast::TypedExpr::Ident {
-                        name: name.clone(),
-                        ty: QalaType::Unknown,
-                        span: *span,
-                    },
-                    QalaType::Unknown,
-                )
-            }
-            ast::Expr::Call { callee, args, span } => {
-                // delegate to the normal call handler, but prepend lhs
-                // virtually. simplest implementation: infer the call as
-                // written (the parser has already collected the actual
-                // args), then re-check the first param against lhs_ty. for
-                // a generic stdlib call (`map`, `filter`, ...), accept
-                // whatever the resolver computed.
-                let typed_call = self.check_call(callee, args, *span);
-                // the type of the typed call is the result type of the
-                // pipeline (lhs flows into the existing first param).
-                let ret_ty = typed_call.ty().clone();
-                (typed_call, ret_ty)
-            }
-            other => {
-                // any other call shape is unsupported.
-                let typed = self.infer_expr(other);
-                let ty = typed.ty().clone();
-                (typed, ty)
-            }
+    /// the enum a bare variant name belongs to. when two enums share the name,
+    /// the wanted type decides, and without one it's an error.
+    fn owner_of(&mut self, variant: &str, want: Option<&QalaType>, span: Span) -> Option<String> {
+        let owners = self.enums_with(variant);
+        if owners.len() < 2 {
+            return owners.into_iter().next();
         }
-    }
-
-    /// type-check a match expression.
-    ///
-    /// the basic typing rule: infer the scrutinee, type each arm body,
-    /// require a common arm body type (Unknown counts as poison), then
-    /// check exhaustiveness.
-    fn check_match(
-        &mut self,
-        scrutinee: &ast::Expr,
-        arms: &[ast::MatchArm],
-        span: Span,
-    ) -> typed_ast::TypedExpr {
-        let typed_scrutinee = self.infer_expr(scrutinee);
-        let scrut_ty = typed_scrutinee.ty().clone();
-        let mut typed_arms: Vec<typed_ast::TypedMatchArm> = Vec::with_capacity(arms.len());
-        let mut result_ty: Option<QalaType> = None;
-        for arm in arms {
-            // check the pattern in a fresh scope so any bindings it
-            // introduces are local to the arm.
-            self.scopes.push(HashMap::new());
-            self.bind_pattern(&arm.pattern, &scrut_ty);
-            let typed_guard = arm
-                .guard
-                .as_ref()
-                .map(|g| self.check_expr(g, &QalaType::Bool));
-            let typed_body = match &arm.body {
-                ast::MatchArmBody::Expr(e) => {
-                    let typed = self.infer_expr(e);
-                    typed_ast::TypedMatchArmBody::Expr(Box::new(typed))
-                }
-                ast::MatchArmBody::Block(b) => {
-                    typed_ast::TypedMatchArmBody::Block(self.check_block(b, None))
-                }
-            };
-            self.scopes.pop();
-            // accumulate the common arm result type.
-            let body_ty = match &typed_body {
-                typed_ast::TypedMatchArmBody::Expr(e) => e.ty().clone(),
-                typed_ast::TypedMatchArmBody::Block(b) => b.ty.clone(),
-            };
-            result_ty = match (result_ty, body_ty.clone()) {
-                (None, b) => Some(b),
-                (Some(a), b) if a.types_match(&b) => Some(a),
-                (Some(_), _) => Some(QalaType::Unknown),
-            };
-            typed_arms.push(typed_ast::TypedMatchArm {
-                pattern: arm.pattern.clone(),
-                guard: typed_guard,
-                body: typed_body,
-                span: arm.span,
-            });
-        }
-        // exhaustiveness check: only against an enum scrutinee.
-        if let QalaType::Named(Symbol(enum_name)) = &scrut_ty
-            && self.symbols.enums.contains_key(enum_name)
+        if let Some(QalaType::Named(Symbol(wanted))) = want
+            && owners.contains(wanted)
         {
-            self.check_match_exhaustive(enum_name, arms, span);
-        } else {
-            // non-enum scrutinee: still warn on multiple guarded
-            // Binding-pattern arms, since they all match the same value
-            // and only the first wins.
-            let guarded_binding_arms = arms
-                .iter()
-                .filter(|a| matches!(a.pattern, ast::Pattern::Binding { .. }) && a.guard.is_some())
-                .count();
-            if guarded_binding_arms > 1 {
-                let w = QalaWarning {
-                    category: "overlapping_guards".to_string(),
-                    message: "multiple guarded arms cover the same pattern; only the first that matches will run".to_string(),
-                    span,
-                    note: None,
-                };
-                self.emit_warning(w);
-            }
+            self.guided = true;
+            return Some(wanted.clone());
         }
-        let ty = result_ty.unwrap_or(QalaType::Unknown);
-        typed_ast::TypedExpr::Match {
-            scrutinee: Box::new(typed_scrutinee),
-            arms: typed_arms,
+        let first = owners[0].clone();
+        self.type_error(
+            span,
+            format!(
+                "`{variant}` is a variant of {}, so say which one: `{first}.{variant}`",
+                owners
+                    .iter()
+                    .map(|owner| format!("`{owner}`"))
+                    .collect::<Vec<_>>()
+                    .join(" and of ")
+            ),
+        );
+        Some(first)
+    }
+
+    fn field(&self, ty: &QalaType, field: &str) -> Option<QalaType> {
+        match ty {
+            QalaType::Named(Symbol(name)) => match self.decl(name) {
+                Some(TypeDecl::Struct(fields)) => fields
+                    .iter()
+                    .find(|(name, _)| name == field)
+                    .map(|(_, ty)| ty.clone()),
+                _ => None,
+            },
+            QalaType::Tuple(elems) => elems.get(field.parse::<usize>().ok()?).cloned(),
+            QalaType::Unknown => Some(QalaType::Unknown),
+            _ => None,
+        }
+    }
+
+    fn no_such(&mut self, what: &str, name: &str, ty: &QalaType, span: Span) {
+        if *ty != QalaType::Unknown {
+            self.type_error(span, format!("no {what} `{name}` on type `{ty}`"));
+        }
+    }
+
+    // ---- values made of other values ---------------------------------------
+
+    /// a user enum's variant with its values, if it has any.
+    fn construct(&mut self, of: &str, name: &str, args: &[&Expr], span: Span) -> TypedExpr {
+        let fields = match self.decl(of) {
+            Some(TypeDecl::Enum(variants)) => variants
+                .iter()
+                .find(|(variant, _)| variant == name)
+                .map(|(_, fields)| fields.clone()),
+            _ => None,
+        };
+        let ty = QalaType::Named(Symbol(of.to_string()));
+        let Some(fields) = fields else {
+            self.type_error(span, format!("variant `{name}` is not part of enum `{of}`"));
+            for arg in args {
+                self.infer(arg, None);
+            }
+            return TypedExpr::Local {
+                name: name.to_string(),
+                ty: QalaType::Unknown,
+                span,
+            };
+        };
+        if args.len() != fields.len() {
+            self.type_error(
+                span,
+                format!(
+                    "variant `{name}` of `{of}` expects {}, found {}",
+                    count(fields.len(), "argument"),
+                    args.len()
+                ),
+            );
+        }
+        let args = args
+            .iter()
+            .enumerate()
+            .map(|(i, arg)| match fields.get(i) {
+                Some(ty) => self.check_expr(arg, ty),
+                None => self.infer(arg, None),
+            })
+            .collect();
+        TypedExpr::Variant {
+            of: of.to_string(),
+            name: name.to_string(),
+            args,
             ty,
             span,
         }
     }
 
-    /// check the match arms against the scrutinee's enum variants. emits
-    /// `NonExhaustiveMatch` when a variant is missing and no wildcard
-    /// covers it. emits a `Type` error for a literal pattern against an
-    /// enum scrutinee. warns `overlapping_guards` when multiple guarded
-    /// arms target the same variant (or the same all-bindings shape).
-    fn check_match_exhaustive(
+    /// `Some`, `None`, `Ok` and `Err`. the side that isn't there gets its type
+    /// from what is wanted, or stays open.
+    fn construct_builtin(
         &mut self,
-        enum_name: &str,
-        arms: &[ast::MatchArm],
-        match_span: Span,
-    ) {
-        let variants: Vec<String> = match self.symbols.enums.get(enum_name) {
-            Some(info) => info.variants.iter().map(|(n, _)| n.clone()).collect(),
-            None => return,
+        name: &str,
+        args: &[&Expr],
+        want: Option<&QalaType>,
+        span: Span,
+    ) -> TypedExpr {
+        let of = if matches!(name, "Ok" | "Err") {
+            "Result"
+        } else {
+            "Option"
         };
-        let mut covered: BTreeSet<String> = BTreeSet::new();
-        let mut has_wildcard = false;
-        let mut guarded_arms_by_variant: HashMap<String, u32> = HashMap::new();
-        let mut guarded_binding_arms: u32 = 0;
-        for arm in arms {
-            match &arm.pattern {
-                ast::Pattern::Variant { name, span, .. } => {
-                    if !variants.contains(name) {
-                        self.errors.push(QalaError::Type {
-                            span: *span,
-                            message: format!("variant `{name}` is not part of enum `{enum_name}`"),
-                        });
-                        continue;
-                    }
-                    if arm.guard.is_some() {
-                        *guarded_arms_by_variant.entry(name.clone()).or_insert(0) += 1;
-                    } else {
-                        // an unguarded variant arm covers the variant.
-                        covered.insert(name.clone());
-                    }
-                }
-                ast::Pattern::Wildcard { .. } => {
-                    has_wildcard = true;
-                }
-                ast::Pattern::Binding { .. } => {
-                    has_wildcard = true;
-                    if arm.guard.is_some() {
-                        guarded_binding_arms += 1;
-                    }
-                }
-                // literal patterns against an enum scrutinee.
-                ast::Pattern::Int { span, .. }
-                | ast::Pattern::Float { span, .. }
-                | ast::Pattern::Byte { span, .. }
-                | ast::Pattern::Str { span, .. }
-                | ast::Pattern::Bool { span, .. } => {
-                    self.errors.push(QalaError::Type {
-                        span: *span,
-                        message: "literal pattern cannot match an enum value".to_string(),
-                    });
-                }
-            }
-        }
-        if !has_wildcard {
-            let mut missing: Vec<String> = variants
-                .iter()
-                .filter(|v| !covered.contains(*v))
-                .cloned()
-                .collect();
-            if !missing.is_empty() {
-                missing.sort();
-                self.errors.push(QalaError::NonExhaustiveMatch {
-                    span: match_span,
-                    enum_name: enum_name.to_string(),
-                    missing,
-                });
-            }
-        }
-        // overlapping_guards: per-variant counts > 1 OR multiple binding
-        // arms with guards (all matching everything).
-        let any_overlap =
-            guarded_arms_by_variant.values().any(|c| *c > 1) || guarded_binding_arms > 1;
-        if any_overlap {
-            let w = QalaWarning {
-                category: "overlapping_guards".to_string(),
-                message: "multiple guarded arms cover the same pattern; only the first that matches will run".to_string(),
-                span: match_span,
-                note: None,
-            };
-            self.emit_warning(w);
-        }
-    }
-
-    /// structural-interface satisfaction check.
-    ///
-    /// looks up the interface's required methods; for each, finds a
-    /// matching `fn TypeName.method` in the symbol table whose
-    /// (param-types, return-type) match (effects NOT compared per open
-    /// question 2). emits one `InterfaceNotSatisfied` carrying the
-    /// `missing` and `mismatched` lists.
-    fn check_satisfies(&mut self, ty: &QalaType, interface_name: &str, use_span: Span) {
-        let type_name = match ty {
-            QalaType::Named(Symbol(s)) => s.clone(),
-            _ => return,
+        let wanted = match (name, want) {
+            ("Some" | "None", Some(QalaType::Option(held))) => Some(&**held),
+            ("Ok", Some(QalaType::Result(held, _))) => Some(&**held),
+            ("Err", Some(QalaType::Result(_, held))) => Some(&**held),
+            _ => None,
         };
-        let interface: Vec<(String, Vec<QalaType>, QalaType)> =
-            match self.symbols.interfaces.get(interface_name) {
-                Some(i) => i
-                    .methods
-                    .iter()
-                    .map(|m| (m.name.clone(), m.params.clone(), m.ret_ty.clone()))
-                    .collect(),
-                None => return,
-            };
-        let mut missing: Vec<String> = Vec::new();
-        let mut mismatched: Vec<(String, String, String)> = Vec::new();
-        for (mname, mparams, mret) in interface {
-            let key = FnKey {
-                type_name: Some(type_name.clone()),
-                name: mname.clone(),
-            };
-            let impl_info = self.symbols.fns.get(&key);
-            match impl_info {
-                None => missing.push(mname),
-                Some(info) => {
-                    // collect impl params, skipping the self slot.
-                    let impl_params: Vec<QalaType> = info
-                        .params
-                        .iter()
-                        .skip(
-                            if info
-                                .params
-                                .first()
-                                .map(|(n, _, _)| n == "self")
-                                .unwrap_or(false)
-                            {
-                                1
-                            } else {
-                                0
-                            },
-                        )
-                        .map(|(_, t, _)| t.clone())
-                        .collect();
-                    // interface method's params skip self (interface
-                    // representations carry Unknown for self -- skip the
-                    // self slot too).
-                    let iface_params: Vec<QalaType> = mparams
-                        .iter()
-                        .skip(if matches!(mparams.first(), Some(QalaType::Unknown)) {
-                            1
-                        } else {
-                            0
-                        })
-                        .cloned()
-                        .collect();
-                    let params_match = iface_params.len() == impl_params.len()
-                        && iface_params
-                            .iter()
-                            .zip(impl_params.iter())
-                            .all(|(a, b)| a.types_match(b));
-                    let ret_match = mret.types_match(&info.ret_ty);
-                    if !params_match || !ret_match {
-                        // build expected / found signature strings.
-                        let expected = format_fn_sig(&iface_params, &mret);
-                        let found = format_fn_sig(&impl_params, &info.ret_ty);
-                        mismatched.push((mname, expected, found));
-                    }
-                }
-            }
-        }
-        if !missing.is_empty() || !mismatched.is_empty() {
-            // sort missing alphabetically for determinism.
-            let mut missing_sorted = missing;
-            missing_sorted.sort();
-            mismatched.sort_by(|a, b| a.0.cmp(&b.0));
-            self.errors.push(QalaError::InterfaceNotSatisfied {
-                span: use_span,
-                ty: type_name,
-                interface: interface_name.to_string(),
-                missing: missing_sorted,
-                mismatched,
-            });
-        }
-    }
-
-    /// bind any names introduced by a pattern into the topmost scope, with
-    /// types derived from the scrutinee type.
-    ///
-    /// the rules: for `Variant { sub }`, look up the
-    /// variant in any enum and use its field types; for `Binding`, bind
-    /// the scrutinee type; for literal / wildcard patterns, nothing.
-    fn bind_pattern(&mut self, pattern: &ast::Pattern, scrut_ty: &QalaType) {
-        match pattern {
-            ast::Pattern::Variant { name, sub, span } => {
-                // find the matching variant. for an enum scrutinee, look in
-                // that enum specifically. otherwise look in any enum.
-                let mut variant_fields: Option<Vec<QalaType>> = None;
-                if let QalaType::Named(Symbol(enum_name)) = scrut_ty
-                    && let Some(info) = self.symbols.enums.get(enum_name)
-                {
-                    for (vname, fields) in &info.variants {
-                        if vname == name {
-                            variant_fields = Some(fields.clone());
-                            break;
-                        }
-                    }
-                    if variant_fields.is_none() {
-                        self.errors.push(QalaError::Type {
-                            span: *span,
-                            message: format!("variant `{name}` is not part of enum `{enum_name}`"),
-                        });
-                    }
-                }
-                if let Some(fields) = variant_fields {
-                    for (i, sub_pat) in sub.iter().enumerate() {
-                        let sub_ty = fields.get(i).cloned().unwrap_or(QalaType::Unknown);
-                        self.bind_pattern(sub_pat, &sub_ty);
-                    }
-                } else {
-                    // recurse with Unknown for each sub-pattern.
-                    for sub_pat in sub {
-                        self.bind_pattern(sub_pat, &QalaType::Unknown);
-                    }
-                }
-            }
-            ast::Pattern::Binding { name, span } => {
-                if let Some(scope) = self.scopes.last_mut() {
-                    scope.insert(
-                        name.clone(),
-                        LocalInfo {
-                            ty: scrut_ty.clone(),
-                            span: *span,
-                            is_mut: false,
-                            // pattern bindings are scoped to the arm; treat
-                            // them like loop variables (no unused_var).
-                            used: false,
-                            is_param: true,
-                        },
-                    );
-                }
-            }
-            // literal / wildcard patterns introduce no bindings.
-            _ => {}
-        }
-    }
-
-    /// pass 3: resolve every function's inferred effect via fixed-point
-    /// iteration over the call graph, then check annotated functions
-    /// against their annotations.
-    ///
-    /// the effect lattice has 4 elements
-    /// (`{}` ⊂ `{io}` ⊂ `{io, alloc}` ⊂ `{io, alloc, panic}` is the worst
-    /// chain) so monotonic ascent on a finite lattice converges in at most
-    /// 3 rounds (Davey & Priestley). [`MAX_ROUNDS`] = 8 is a generous
-    /// development-time sentinel; a debug_assert fires if we hit it, but
-    /// production code is bounded by the proof.
-    fn resolve_function_effects(&mut self) {
-        const MAX_ROUNDS: usize = 8;
-        // initialise every FnInfo's inferred_effect with the body intrinsic
-        // (annotated effects are checked against, not initialised from).
-        let keys: Vec<FnKey> = self.body_records.keys().cloned().collect();
-        for key in &keys {
-            if let Some(info) = self.symbols.fns.get_mut(key) {
-                let intrinsic = self
-                    .body_records
-                    .get(key)
-                    .map(|r| r.intrinsic)
-                    .unwrap_or(EffectSet::pure());
-                info.inferred_effect = Some(intrinsic);
-            }
-        }
-        // outer loop: iterate until no FnInfo's inferred_effect changes.
-        for round in 0..MAX_ROUNDS {
-            let mut changed = false;
-            for key in &keys {
-                let body_rec = match self.body_records.get(key) {
-                    Some(r) => r,
-                    None => continue,
-                };
-                let mut e = body_rec.intrinsic;
-                for callee_key in &body_rec.called {
-                    if let Some(callee_info) = self.symbols.fns.get(callee_key) {
-                        if let Some(eff) = callee_info.inferred_effect {
-                            e = e.union(eff);
-                        } else if let Some(eff) = callee_info.annotated_effect {
-                            e = e.union(eff);
-                        }
-                    } else if let Some(stdlib_eff) = stdlib_effect(callee_key) {
-                        e = e.union(stdlib_eff);
-                    }
-                }
-                if let Some(info_mut) = self.symbols.fns.get_mut(key) {
-                    let old = info_mut.inferred_effect.unwrap_or(EffectSet::pure());
-                    let new = old.union(e);
-                    if new != old {
-                        info_mut.inferred_effect = Some(new);
-                        changed = true;
-                    }
-                }
-            }
-            if !changed {
-                break;
-            }
-            // safety sentinel: the lattice proof says <= 3 rounds. if we
-            // hit MAX_ROUNDS - 1, something is wrong.
-            debug_assert!(
-                round < MAX_ROUNDS - 1,
-                "effect fixed-point did not converge in {MAX_ROUNDS} rounds"
+        let takes = usize::from(name != "None");
+        if args.len() != takes {
+            self.type_error(
+                span,
+                format!(
+                    "`{name}` expects {}, found {}",
+                    count(takes, "argument"),
+                    args.len()
+                ),
             );
         }
-        // after settling: check annotated callers against their callees.
-        // candidates were recorded at every call site whose enclosing fn had
-        // an annotated_effect. emit EffectViolation when the callee's
-        // (inferred or annotated) effect is not a subset of the caller's
-        // annotation.
-        let candidates: Vec<EffectViolationCandidate> = keys
+        let args: Vec<TypedExpr> = args
             .iter()
-            .flat_map(|k| {
-                self.body_records
-                    .get(k)
-                    .map(|r| r.callsites_to_check.clone())
-                    .unwrap_or_default()
+            .map(|arg| match wanted {
+                Some(wanted) => self.check_expr(arg, wanted),
+                None => self.infer(arg, None),
             })
             .collect();
-        for cand in candidates {
-            let caller_eff = self
-                .symbols
-                .fns
-                .get(&cand.caller_key)
-                .and_then(|info| info.annotated_effect)
-                .unwrap_or(EffectSet::full());
-            let callee_eff = if let Some(callee_info) = self.symbols.fns.get(&cand.callee_key) {
-                callee_info
-                    .inferred_effect
-                    .or(callee_info.annotated_effect)
-                    .unwrap_or(EffectSet::pure())
-            } else if let Some(eff) = stdlib_effect(&cand.callee_key) {
-                eff
-            } else {
-                EffectSet::pure()
+        let ty = match (wanted, want) {
+            (Some(_), Some(want)) => {
+                self.guided = true;
+                want.clone()
+            }
+            _ => {
+                let held = args.first().map_or(QalaType::Never, |arg| arg.ty().clone());
+                match name {
+                    "Ok" => QalaType::Result(Box::new(held), Box::new(QalaType::Never)),
+                    "Err" => QalaType::Result(Box::new(QalaType::Never), Box::new(held)),
+                    _ => QalaType::Option(Box::new(held)),
+                }
+            }
+        };
+        TypedExpr::Variant {
+            of: of.to_string(),
+            name: name.to_string(),
+            args,
+            ty,
+            span,
+        }
+    }
+
+    /// an array literal is a `[T]`. it is a `[T; n]` where one is wanted.
+    fn infer_array(&mut self, elems: &[Expr], want: Option<&QalaType>, span: Span) -> TypedExpr {
+        let (elems, ty) = match want {
+            Some(want @ QalaType::Array(elem, len)) => {
+                self.guided |= len.is_some() || elems.is_empty();
+                let found = elems.len();
+                let elems: Vec<_> = elems.iter().map(|e| self.check_expr(e, elem)).collect();
+                if len.is_some_and(|len| len != found) {
+                    self.mismatch(
+                        span,
+                        want.display(),
+                        &QalaType::Array(elem.clone(), Some(found)),
+                    );
+                }
+                (elems, want.clone())
+            }
+            _ if elems.is_empty() => {
+                self.type_error(
+                    span,
+                    "cannot infer element type of empty array. give it one: `let xs: [i64] = []`",
+                );
+                (Vec::new(), QalaType::Unknown)
+            }
+            _ => {
+                let mut elem = None;
+                let elems: Vec<_> = elems
+                    .iter()
+                    .map(|e| {
+                        let e = self.infer(e, None);
+                        elem = Some(self.merge(elem.take(), e.ty(), e.span()));
+                        e
+                    })
+                    .collect();
+                let elem = elem.unwrap_or(QalaType::Unknown);
+                (elems, QalaType::Array(Box::new(elem), None))
+            }
+        };
+        TypedExpr::ArrayLit { elems, ty, span }
+    }
+
+    fn infer_struct(&mut self, name: &str, fields: &[ast::FieldInit], span: Span) -> TypedExpr {
+        let declared = match self.decl(name) {
+            Some(TypeDecl::Struct(fields)) => fields.clone(),
+            _ => {
+                self.undefined(name, span);
+                for field in fields {
+                    self.infer(&field.value, None);
+                }
+                return TypedExpr::StructLit {
+                    name: name.to_string(),
+                    fields: Vec::new(),
+                    ty: QalaType::Unknown,
+                    span,
+                };
+            }
+        };
+        let missing: Vec<&str> = declared
+            .iter()
+            .filter(|(name, _)| !fields.iter().any(|f| f.name == *name))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if !missing.is_empty() {
+            let message = format!(
+                "missing field(s) in struct literal `{name}`: {}",
+                missing.join(", ")
+            );
+            self.type_error(span, message);
+        }
+        self.no_repeats("field", fields.iter().map(|f| (&f.name, f.span)));
+        let fields = fields
+            .iter()
+            .map(|field| {
+                let value = match declared.iter().find(|(name, _)| *name == field.name) {
+                    Some((_, ty)) => self.check_expr(&field.value, ty),
+                    None => {
+                        self.type_error(
+                            field.span,
+                            format!("no field `{}` on struct `{name}`", field.name),
+                        );
+                        self.infer(&field.value, None)
+                    }
+                };
+                TypedFieldInit {
+                    name: field.name.clone(),
+                    value,
+                    span: field.span,
+                }
+            })
+            .collect();
+        TypedExpr::StructLit {
+            name: name.to_string(),
+            fields,
+            ty: QalaType::Named(Symbol(name.to_string())),
+            span,
+        }
+    }
+
+    // ---- operators ---------------------------------------------------------
+
+    /// `expr?`: the value inside, or leave the function with the failure. so
+    /// the function has to be able to return that failure.
+    fn infer_try(&mut self, expr: &Expr, span: Span) -> TypedExpr {
+        self.can_leave("?", span);
+        let expr = self.infer(expr, None);
+        let returns = self.returns.clone();
+        let ty = match (expr.ty(), &returns) {
+            (QalaType::Unknown, _) => QalaType::Unknown,
+            (QalaType::Option(held), QalaType::Option(_)) => (**held).clone(),
+            (QalaType::Result(held, error), QalaType::Result(_, wanted)) => {
+                let (held, error) = ((**held).clone(), (**error).clone());
+                self.require(&error, wanted, span);
+                held
+            }
+            (QalaType::Option(held) | QalaType::Result(held, _), _) => {
+                let held = (**held).clone();
+                if returns != QalaType::Unknown {
+                    let message = match &returns {
+                        QalaType::Option(_) | QalaType::Result(..) => format!(
+                            "`?` on `{}` inside a function that returns `{returns}`",
+                            expr.ty()
+                        ),
+                        _ => format!(
+                            "`?` outside a Result-returning or Option-returning function (return type is `{returns}`); change the return type to `Result<_, _>` or `Option<_>`"
+                        ),
+                    };
+                    self.errors
+                        .push(QalaError::RedundantQuestionOperator { span, message });
+                }
+                held
+            }
+            (other, _) => {
+                let message = format!("`?` operand must be Result or Option, found `{other}`");
+                self.type_error(span, message);
+                QalaType::Unknown
+            }
+        };
+        TypedExpr::Try {
+            expr: Box::new(expr),
+            ty,
+            span,
+        }
+    }
+
+    fn infer_binary(&mut self, op: &BinOp, lhs: &Expr, rhs: &Expr, span: Span) -> TypedExpr {
+        use QalaType::*;
+        if matches!(op, BinOp::And | BinOp::Or) {
+            return TypedExpr::Binary {
+                op: op.clone(),
+                lhs: Box::new(self.check_expr(lhs, &Bool)),
+                rhs: Box::new(self.check_expr(rhs, &Bool)),
+                ty: Bool,
+                span,
             };
-            if !callee_eff.is_subset_of(caller_eff) {
-                self.errors.push(QalaError::EffectViolation {
-                    span: cand.call_span,
-                    caller: cand.caller_key.name.clone(),
-                    caller_effect: caller_eff.display(),
-                    callee: cand.callee_key.name.clone(),
-                    callee_effect: callee_eff.display(),
+        }
+        let lhs = self.infer(lhs, None);
+        // the left side can tell the right which `Red` is meant.
+        let hint = matches!(lhs.ty(), Named(_)).then(|| lhs.ty().clone());
+        let rhs = self.infer(rhs, hint.as_ref());
+        let shared = lhs.ty().join(rhs.ty());
+        if shared.is_none() {
+            self.mismatch(span, lhs.ty().display(), rhs.ty());
+        }
+        let shared = shared.unwrap_or(Unknown);
+        let works = match op {
+            BinOp::Add => matches!(shared, I64 | F64 | Str | Never | Unknown),
+            BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
+                matches!(shared, I64 | F64 | Never | Unknown)
+            }
+            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                matches!(shared, I64 | F64 | Byte | Str | Never | Unknown)
+            }
+            _ => true,
+        };
+        if !works {
+            self.type_error(
+                span,
+                format!("`{}` doesn't work on `{shared}`", op.symbol()),
+            );
+        }
+        let ty = match op {
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem if works => shared,
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => Unknown,
+            _ => Bool,
+        };
+        TypedExpr::Binary {
+            op: op.clone(),
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+            ty,
+            span,
+        }
+    }
+}
+
+// ---- calls -----------------------------------------------------------------
+
+impl<'src> Checker<'src> {
+    /// write a call down for `effects.rs`.
+    fn record(&mut self, name: String, span: Span, effect: Latent, unsaid: Option<String>) {
+        self.calls.push(Call {
+            name,
+            span,
+            effect,
+            unsaid,
+        });
+    }
+
+    fn check_call(
+        &mut self,
+        callee: &Expr,
+        args: &[&Expr],
+        want: Option<&QalaType>,
+        span: Span,
+    ) -> TypedExpr {
+        if let Expr::Ident { name, span: at } = callee
+            && !self.scopes.iter().any(|scope| scope.contains_key(name))
+        {
+            let key = free(name);
+            if self.fns.contains_key(&key) {
+                return on_line_of(*at, self.call_function(key, None, args, span));
+            }
+            if let Some((_, builtin)) = stdlib::find(name) {
+                return on_line_of(*at, self.call_builtin(builtin, None, args, span));
+            }
+            if is_builtin_variant(name) {
+                return self.construct_builtin(name, args, want, span);
+            }
+            if let Some(owner) = self.owner_of(name, want, *at) {
+                return self.construct(&owner, name, args, span);
+            }
+        }
+        // anything else has to be a value that is a function.
+        let callee = self.infer(callee, None);
+        self.call_value(callee, args, span)
+    }
+
+    fn call_function(
+        &mut self,
+        key: FnKey,
+        receiver: Option<TypedExpr>,
+        args: &[&Expr],
+        span: Span,
+    ) -> TypedExpr {
+        let signature = self.fns[&key].clone();
+        self.record(key.to_string(), span, Latent::function(key.clone()), None);
+        let mut typed = self.check_args(&key.to_string(), &signature.params, args, span);
+        if let Some(receiver) = receiver {
+            typed.insert(0, receiver);
+        }
+        direct_call(key, typed, signature.returns, span)
+    }
+
+    fn check_args(
+        &mut self,
+        name: &str,
+        params: &[Param],
+        args: &[&Expr],
+        span: Span,
+    ) -> Vec<TypedExpr> {
+        let mut typed: Vec<TypedExpr> = args
+            .iter()
+            .enumerate()
+            .map(|(i, arg)| match params.get(i) {
+                Some(param) => self.check_expr(arg, &param.ty),
+                None => self.infer(arg, None),
+            })
+            .collect();
+        // a mistake in the default itself is reported where it is written.
+        let defaults = params
+            .iter()
+            .skip(args.len())
+            .map_while(|p| p.default.as_ref());
+        typed.extend(
+            defaults
+                .map(|default| self.infer(default, None))
+                .collect::<Vec<_>>(),
+        );
+        self.check_count(name, params.len(), typed.len(), args.len(), span);
+        typed
+    }
+
+    fn check_count(&mut self, name: &str, wants: usize, has: usize, given: usize, span: Span) {
+        if wants != has {
+            self.type_error(
+                span,
+                format!(
+                    "function `{name}` expects {}, found {given}",
+                    count(wants, "argument")
+                ),
+            );
+        }
+        // one byte of bytecode counts the arguments, and `self` is one of them.
+        if has > 254 {
+            self.type_error(span, "a call can pass at most 254 arguments");
+        }
+    }
+
+    /// call whatever function a value holds.
+    fn call_value(&mut self, callee: TypedExpr, args: &[&Expr], span: Span) -> TypedExpr {
+        let ty = callee.ty().clone();
+        let (args, returns) = match &ty {
+            QalaType::Function {
+                params,
+                returns,
+                effect,
+            } => {
+                let name = self.name_of(callee.span());
+                let unsaid = effect.known.is_none().then(|| ty.display());
+                self.record(name.clone(), span, effect.clone(), unsaid);
+                let params: Vec<Param> = params
+                    .iter()
+                    .map(|ty| Param {
+                        ty: ty.clone(),
+                        default: None,
+                    })
+                    .collect();
+                let args = self.check_args(&name, &params, args, span);
+                (args, (**returns).clone())
+            }
+            _ => {
+                // an `Unknown` had its error already. if it somehow hasn't,
+                // nobody knows what this call does, and it can't pass.
+                if ty != QalaType::Unknown || self.errors.is_empty() {
+                    self.type_error(span, format!("cannot call value of type `{ty}`"));
+                }
+                let args = args.iter().map(|arg| self.infer(arg, None)).collect();
+                (args, QalaType::Unknown)
+            }
+        };
+        TypedExpr::Call {
+            callee: Box::new(callee),
+            args,
+            ty: returns,
+            span,
+        }
+    }
+
+    /// what the source calls something, for a message: its text, if it's short.
+    fn name_of(&self, span: Span) -> String {
+        let text = span.slice(self.src);
+        if text.contains('\n') || text.chars().count() > 40 {
+            return "this function".to_string();
+        }
+        text.to_string()
+    }
+
+    fn check_method_call(
+        &mut self,
+        receiver: &Expr,
+        name: &str,
+        args: &[&Expr],
+        span: Span,
+    ) -> TypedExpr {
+        // `Config.default()` and `Shape.Circle(1.0)` name a type, not a value.
+        if let Some(of) = self.type_named(receiver) {
+            let key = FnKey {
+                type_name: Some(of.clone()),
+                name: name.to_string(),
+            };
+            match self.fns.get(&key).map(|s| s.takes_self) {
+                Some(false) => return self.call_function(key, None, args, span),
+                Some(true) => self.type_error(
+                    span,
+                    format!("`{key}` works on a `{of}`, so call it on one: `value.{name}(...)`"),
+                ),
+                None if matches!(self.decl(&of), Some(TypeDecl::Enum(_))) => {
+                    return self.construct(&of, name, args, span);
+                }
+                None => self.type_error(span, format!("no function `{name}` on type `{of}`")),
+            }
+            return self.poisoned_call(args, span);
+        }
+
+        let receiver = self.infer(receiver, None);
+        let ty = receiver.ty().clone();
+        if let QalaType::Named(Symbol(of)) = &ty {
+            let key = FnKey {
+                type_name: Some(of.clone()),
+                name: name.to_string(),
+            };
+            match self.fns.get(&key).map(|s| s.takes_self) {
+                Some(true) => return self.call_function(key, Some(receiver), args, span),
+                Some(false) => {
+                    self.type_error(
+                        span,
+                        format!(
+                            "`{key}` doesn't take `self`, so call it on the type: `{key}(...)`"
+                        ),
+                    );
+                }
+                None => {
+                    if let Some(TypeDecl::Interface(methods)) = self.decl(of)
+                        && let Some(method) = methods.iter().find(|m| m.name == name)
+                    {
+                        let returns = method.returns.clone();
+                        let effect = method.says.map_or(Latent::unsaid(), Latent::known);
+                        let unsaid = method.says.is_none().then(|| method.display());
+                        let params: Vec<Param> = method
+                            .params
+                            .iter()
+                            .map(|ty| Param {
+                                ty: ty.clone(),
+                                default: None,
+                            })
+                            .collect();
+                        self.record(key.to_string(), span, effect, unsaid);
+                        let args = self.check_args(&key.to_string(), &params, args, span);
+                        return TypedExpr::MethodCall {
+                            receiver: Box::new(receiver),
+                            name: name.to_string(),
+                            args,
+                            ty: returns,
+                            span,
+                        };
+                    }
+                    // a field that holds a function.
+                    if let Some(field) = self.field(&ty, name) {
+                        // `h.run` in `h.run(5)`.
+                        let at = receiver.span();
+                        let dot = self.src.get(at.end()..).and_then(|rest| rest.find(name));
+                        let len = at.len as usize + dot.unwrap_or(0) + name.len();
+                        let callee = TypedExpr::FieldAccess {
+                            span: Span::new(at.start as usize, len),
+                            obj: Box::new(receiver),
+                            name: name.to_string(),
+                            ty: field,
+                        };
+                        return self.call_value(callee, args, span);
+                    }
+                    self.no_such("method", name, &ty, span);
+                }
+            }
+        } else if ty == QalaType::FileHandle
+            && let Some((_, builtin)) = match name {
+                "read_all" => stdlib::find("FileHandle.read_all"),
+                "close" => stdlib::find("close"),
+                _ => None,
+            }
+        {
+            return self.call_builtin(builtin, Some(receiver), args, span);
+        } else {
+            self.no_such("method", name, &ty, span);
+        }
+        for arg in args {
+            self.infer(arg, None);
+        }
+        TypedExpr::MethodCall {
+            receiver: Box::new(receiver),
+            name: name.to_string(),
+            args: Vec::new(),
+            ty: QalaType::Unknown,
+            span,
+        }
+    }
+
+    /// a call that has had its error. the arguments are still checked.
+    fn poisoned_call(&mut self, args: &[&Expr], span: Span) -> TypedExpr {
+        for arg in args {
+            self.infer(arg, None);
+        }
+        TypedExpr::Local {
+            name: String::new(),
+            ty: QalaType::Unknown,
+            span,
+        }
+    }
+
+    /// a call to a built-in. half of them work on more than one type, so those
+    /// are checked by hand.
+    fn call_builtin(
+        &mut self,
+        builtin: &'static Builtin,
+        receiver: Option<TypedExpr>,
+        args: &[&Expr],
+        span: Span,
+    ) -> TypedExpr {
+        use QalaType::*;
+        let name = builtin.name;
+        self.record(name.to_string(), span, Latent::known(builtin.effect), None);
+        let key = match name.split_once('.') {
+            Some((of, method)) => FnKey {
+                type_name: Some(of.to_string()),
+                name: method.to_string(),
+            },
+            None => free(name),
+        };
+        if let Some(receiver) = receiver {
+            self.check_count(name, 0, args.len(), args.len(), span);
+            let returns = match name {
+                "close" => Void,
+                _ => Result(Box::new(Str), Box::new(Str)),
+            };
+            return direct_call(key, vec![receiver], returns, span);
+        }
+        let wants = match name {
+            "reduce" => 3,
+            "push" | "map" | "filter" => 2,
+            _ => 1,
+        };
+        if args.len() != wants {
+            self.check_count(name, wants, args.len(), args.len(), span);
+            let args = args.iter().map(|arg| self.infer(arg, None)).collect();
+            return direct_call(key, args, Unknown, span);
+        }
+        if let Some((params, returns)) = fixed_types(name) {
+            let args = args
+                .iter()
+                .zip(&params)
+                .map(|(arg, ty)| self.check_expr(arg, ty))
+                .collect();
+            return direct_call(key, args, returns, span);
+        }
+        let first = self.infer(args[0], None);
+        let of = first.ty().clone();
+        let at = first.span();
+        let (args, returns) = match name {
+            "type_of" => (vec![first], Str),
+            "len" => {
+                if !matches!(of, Array(..) | Str | Never | Unknown) {
+                    self.type_error(
+                        at,
+                        format!("`len` takes an array or a string, found `{of}`"),
+                    );
+                }
+                (vec![first], I64)
+            }
+            "abs" => {
+                if !matches!(of, I64 | F64 | Never) {
+                    self.mismatch(at, "i64 or f64", &of);
+                }
+                let returns = if matches!(of, I64 | F64) { of } else { Unknown };
+                (vec![first], returns)
+            }
+            "push" => {
+                let elem = self.growable(name, &of, at);
+                let value = match elem {
+                    Unknown => self.infer(args[1], None),
+                    elem => self.check_expr(args[1], &elem),
+                };
+                (vec![first, value], Void)
+            }
+            "pop" => {
+                let elem = self.growable(name, &of, at);
+                (vec![first], Option(Box::new(elem)))
+            }
+            "map" => {
+                let elem = self.element(name, &of, at);
+                let (f, returns) = self.check_callback(args[1], &[elem], None);
+                (vec![first, f], Array(Box::new(returns), None))
+            }
+            "filter" => {
+                let elem = self.element(name, &of, at);
+                let (f, _) = self.check_callback(args[1], std::slice::from_ref(&elem), Some(&Bool));
+                (vec![first, f], Array(Box::new(elem), None))
+            }
+            _ => {
+                // the callback takes the running value back, so its result has
+                // to fit where the starting value went.
+                let elem = self.element(name, &of, at);
+                let start = self.infer(args[1], None);
+                let given = [start.ty().clone(), elem];
+                let (f, returns) = self.check_callback(args[2], &given, None);
+                if let Function { params, .. } = f.ty()
+                    && let Some(takes) = params.first().cloned()
+                    && returns != Unknown
+                {
+                    let before = self.flows.len();
+                    self.require(&returns, &takes, f.span());
+                    self.are_arguments(before);
+                }
+                let ty = self.merge(Some(given[0].clone()), &returns, f.span());
+                (vec![first, start, f], ty)
+            }
+        };
+        direct_call(key, args, returns, span)
+    }
+
+    /// what an array holds, for the built-ins that go through one.
+    fn element(&mut self, name: &str, array: &QalaType, span: Span) -> QalaType {
+        match array {
+            QalaType::Array(elem, _) => (**elem).clone(),
+            QalaType::Unknown => QalaType::Unknown,
+            other => {
+                self.type_error(
+                    span,
+                    format!("`{name}` takes an array first, found `{other}`"),
+                );
+                QalaType::Unknown
+            }
+        }
+    }
+
+    /// like [`element`](Self::element), for `push` and `pop`. an array with its
+    /// length in its type has to keep it.
+    fn growable(&mut self, name: &str, array: &QalaType, span: Span) -> QalaType {
+        if let QalaType::Array(elem, Some(n)) = array {
+            self.type_error(
+                span,
+                format!(
+                    "`{name}` changes how long an array is, and a `{array}` always has {}. use a `[{elem}]`",
+                    count(*n, "element")
+                ),
+            );
+        }
+        self.element(name, array, span)
+    }
+
+    /// the function `map`, `filter` or `reduce` calls, and what it returns. the
+    /// call happens inside the built-in, so it is written down here.
+    fn check_callback(
+        &mut self,
+        arg: &Expr,
+        given: &[QalaType],
+        returns: Option<&QalaType>,
+    ) -> (TypedExpr, QalaType) {
+        let f = self.infer(arg, None);
+        let ty = f.ty().clone();
+        let span = f.span();
+        if ty == QalaType::Unknown {
+            return (f, QalaType::Unknown);
+        }
+        let mut moves = Moves::default();
+        if let QalaType::Function {
+            params,
+            returns: got,
+            effect,
+        } = &ty
+            && params.len() == given.len()
+            && given
+                .iter()
+                .zip(params)
+                .all(|(g, p)| self.fits(g, p, &mut moves))
+            && returns.is_none_or(|want| self.fits(got, want, &mut moves))
+        {
+            let before = self.flows.len();
+            self.carry(moves, span);
+            self.are_arguments(before);
+            let unsaid = effect.known.is_none().then(|| ty.display());
+            self.record(self.name_of(span), span, effect.clone(), unsaid);
+            return (f, (**got).clone());
+        }
+        let given: Vec<String> = given.iter().map(QalaType::display).collect();
+        let returns = returns.map_or("_".to_string(), QalaType::display);
+        self.mismatch(span, format!("fn({}) -> {returns}", given.join(", ")), &ty);
+        (f, QalaType::Unknown)
+    }
+
+    // ---- fitting one type into another -------------------------------------
+
+    /// report it when a value of type `from` can't go where an `into` is wanted.
+    fn require(&mut self, from: &QalaType, into: &QalaType, span: Span) {
+        let mut moves = Moves::default();
+        if self.fits(from, into, &mut moves) {
+            self.carry(moves, span);
+        } else if let Some(unmet) = moves.unmet {
+            self.errors.push(QalaError::InterfaceNotSatisfied {
+                span,
+                ty: unmet.ty,
+                interface: unmet.interface,
+                missing: unmet.missing,
+                mismatched: unmet.mismatched,
+            });
+        } else {
+            self.mismatch(span, into.display(), from);
+        }
+    }
+
+    /// remember the function values that moved. what they do isn't known until
+    /// every body has been read.
+    fn carry(&mut self, moves: Moves, span: Span) {
+        for m in moves.values {
+            if m.into.known.is_some() {
+                self.flows.push(Flow {
+                    name: m.name.unwrap_or_else(|| self.name_of(span)),
+                    span,
+                    from: m.from,
+                    into: m.into,
+                    place: m.place,
+                    is_argument: m.is_argument,
                 });
             }
         }
     }
 
-    /// emit a warning, honouring the per-line directive table.
-    fn emit_warning(&mut self, w: QalaWarning) {
-        if self.is_silenced(w.span, &w.category) {
+    /// the functions carried since then are what a callback gets, see
+    /// [`Flow::is_argument`].
+    fn are_arguments(&mut self, since: usize) {
+        for flow in &mut self.flows[since..] {
+            flow.is_argument = true;
+        }
+    }
+
+    /// one type for a place that several values end up in, like the elements of
+    /// an array.
+    fn merge(&mut self, so_far: Option<QalaType>, next: &QalaType, span: Span) -> QalaType {
+        let Some(so_far) = so_far else {
+            return next.clone();
+        };
+        so_far.join(next).unwrap_or_else(|| {
+            self.require(next, &so_far, span);
+            so_far
+        })
+    }
+
+    fn fits(&self, from: &QalaType, into: &QalaType, moves: &mut Moves) -> bool {
+        use QalaType::*;
+        match (from, into) {
+            (Unknown | Never, _) | (_, Unknown) => true,
+            // two names for one array can both push to it, so what each of them
+            // allows has to be the same.
+            (Array(a, n), Array(b, m)) => {
+                n == m && self.fits(a, b, moves) && self.fits(b, a, moves)
+            }
+            (Tuple(a), Tuple(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| self.fits(a, b, moves))
+            }
+            (Option(a), Option(b)) => self.fits(a, b, moves),
+            (Result(a, e), Result(b, f)) => self.fits(a, b, moves) && self.fits(e, f, moves),
+            (
+                Function {
+                    params: takes,
+                    returns: a,
+                    effect,
+                },
+                Function {
+                    params: given,
+                    returns: b,
+                    effect: allowed,
+                },
+            ) => {
+                moves.values.push(Move {
+                    name: None,
+                    from: effect.clone(),
+                    into: allowed.clone(),
+                    place: "a function here".to_string(),
+                    is_argument: false,
+                });
+                // whoever calls it will hand it what the new place says.
+                let before = moves.values.len();
+                let args = takes.len() == given.len()
+                    && given.iter().zip(takes).all(|(g, t)| self.fits(g, t, moves));
+                for m in &mut moves.values[before..] {
+                    m.is_argument = true;
+                }
+                args && self.fits(a, b, moves)
+            }
+            (_, Named(Symbol(name))) if from != into => match self.decl(name) {
+                Some(TypeDecl::Interface(methods)) => self.satisfies(from, name, methods, moves),
+                _ => false,
+            },
+            _ => from == into,
+        }
+    }
+
+    /// whether a type has every method an interface asks for.
+    fn satisfies(
+        &self,
+        ty: &QalaType,
+        interface: &str,
+        wanted: &[Method],
+        moves: &mut Moves,
+    ) -> bool {
+        if !matches!(ty, QalaType::Named(_) | QalaType::FileHandle) {
+            return false;
+        }
+        let pair = (ty.display(), interface.to_string());
+        if moves.assumed.contains(&pair) {
+            return true;
+        }
+        moves.assumed.push(pair);
+        let mut missing = Vec::new();
+        let mut mismatched = Vec::new();
+        for method in wanted {
+            let Some((params, returns, effect)) = self.method(ty, &method.name) else {
+                missing.push(method.name.clone());
+                continue;
+            };
+            let mut inner = Moves {
+                assumed: moves.assumed.clone(),
+                ..Moves::default()
+            };
+            let same = params.len() == method.params.len()
+                && method
+                    .params
+                    .iter()
+                    .zip(&params)
+                    .all(|(g, t)| self.fits(g, t, &mut inner))
+                && self.fits(&returns, &method.returns, &mut inner);
+            if !same {
+                mismatched.push((
+                    method.name.clone(),
+                    signature_text(&method.params, &method.returns),
+                    signature_text(&params, &returns),
+                ));
+                continue;
+            }
+            moves.values.append(&mut inner.values);
+            moves.values.push(Move {
+                name: Some(format!("{ty}.{}", method.name)),
+                from: effect,
+                into: method.says.map_or(Latent::unsaid(), Latent::known),
+                place: format!("`{interface}.{}`", method.name),
+                is_argument: false,
+            });
+        }
+        if missing.is_empty() && mismatched.is_empty() {
+            return true;
+        }
+        missing.sort();
+        mismatched.sort();
+        moves.unmet.get_or_insert(Unmet {
+            ty: ty.display(),
+            interface: interface.to_string(),
+            missing,
+            mismatched,
+        });
+        false
+    }
+
+    /// a type's method: what it takes besides `self`, what it returns, and what
+    /// it can do.
+    fn method(&self, ty: &QalaType, name: &str) -> Option<(Vec<QalaType>, QalaType, Latent)> {
+        let QalaType::Named(Symbol(of)) = ty else {
+            let io = Latent::known(EffectSet::io());
+            let text = || Box::new(QalaType::Str);
+            return match name {
+                "read_all" => Some((Vec::new(), QalaType::Result(text(), text()), io)),
+                "close" => Some((Vec::new(), QalaType::Void, io)),
+                _ => None,
+            };
+        };
+        if let Some(TypeDecl::Interface(methods)) = self.decl(of) {
+            let method = methods.iter().find(|m| m.name == name)?;
+            let effect = method.says.map_or(Latent::unsaid(), Latent::known);
+            return Some((method.params.clone(), method.returns.clone(), effect));
+        }
+        let key = FnKey {
+            type_name: Some(of.clone()),
+            name: name.to_string(),
+        };
+        let signature = self.fns.get(&key).filter(|s| s.takes_self)?;
+        let params = signature.params.iter().map(|p| p.ty.clone()).collect();
+        Some((params, signature.returns.clone(), Latent::function(key)))
+    }
+
+    // ---- match -------------------------------------------------------------
+
+    fn check_match(
+        &mut self,
+        scrutinee: &Expr,
+        arms: &[ast::MatchArm],
+        want: Option<&QalaType>,
+        span: Span,
+    ) -> TypedExpr {
+        let scrutinee = self.infer(scrutinee, None);
+        let on = scrutinee.ty().clone();
+        let mut ty: Option<QalaType> = None;
+        let mut typed = Vec::with_capacity(arms.len());
+        for arm in arms {
+            self.scopes.push(HashMap::new());
+            let pattern = self.check_pattern(&arm.pattern, &on);
+            let guard = arm
+                .guard
+                .as_ref()
+                .map(|guard| self.check_expr(guard, &QalaType::Bool));
+            let (body, body_ty) = match &arm.body {
+                ast::MatchArmBody::Expr(e) => {
+                    let e = match want {
+                        Some(want) => self.check_expr(e, want),
+                        None => self.infer(e, None),
+                    };
+                    let ty = e.ty().clone();
+                    (TypedMatchArmBody::Expr(Box::new(e)), ty)
+                }
+                ast::MatchArmBody::Block(b) => {
+                    let b = self.check_block(b, want);
+                    if let Some(want) = want {
+                        self.require(&b.ty, want, b.span);
+                    }
+                    let ty = b.ty.clone();
+                    (TypedMatchArmBody::Block(b), ty)
+                }
+            };
+            self.pop_scope();
+            ty = Some(match (want, &body_ty) {
+                (Some(want), found) if *found != QalaType::Never => want.clone(),
+                _ => self.merge(ty.take(), &body_ty, arm.body.span()),
+            });
+            typed.push(TypedMatchArm {
+                pattern,
+                guard,
+                body,
+                span: arm.span,
+            });
+        }
+        self.check_covered(&on, &typed, span);
+        self.warn_about_guards(&typed, span);
+        TypedExpr::Match {
+            scrutinee: Box::new(scrutinee),
+            arms: typed,
+            ty: ty.unwrap_or(QalaType::Unknown),
+            span,
+        }
+    }
+
+    /// the variants a type has, with what each one holds. `bool` counts as two
+    /// variants that hold nothing. `None` for a type with no such list.
+    fn variants(&self, ty: &QalaType) -> Option<Vec<(String, Vec<QalaType>)>> {
+        let one = |name: &str, held: &[&QalaType]| {
+            (
+                name.to_string(),
+                held.iter().map(|ty| (*ty).clone()).collect(),
+            )
+        };
+        match ty {
+            QalaType::Named(Symbol(name)) => match self.decl(name) {
+                Some(TypeDecl::Enum(variants)) => Some(variants.clone()),
+                _ => None,
+            },
+            QalaType::Option(held) => Some(vec![one("Some", &[held]), one("None", &[])]),
+            QalaType::Result(ok, err) => Some(vec![one("Ok", &[ok]), one("Err", &[err])]),
+            QalaType::Bool => Some(vec![one("true", &[]), one("false", &[])]),
+            _ => None,
+        }
+    }
+
+    /// check a pattern against what it has to match and put its names in scope.
+    /// the parser can't tell a bare `Red` from a new name, so that is settled
+    /// here and the pattern comes back the way it was meant.
+    fn check_pattern(&mut self, pattern: &Pattern, on: &QalaType) -> Pattern {
+        let variants = self.variants(on).filter(|_| *on != QalaType::Bool);
+        let find = |name: &str| {
+            variants
+                .iter()
+                .flatten()
+                .find(|(variant, _)| variant == name)
+                .map(|(_, held)| held.clone())
+        };
+        let literal = match pattern {
+            Pattern::Wildcard { .. } => return pattern.clone(),
+            Pattern::Binding { name, span } => {
+                match find(name) {
+                    Some(held) if held.is_empty() => {}
+                    Some(held) => self.type_error(
+                        *span,
+                        format!(
+                            "variant `{name}` holds {}, so write `{name}({})`",
+                            count(held.len(), "value"),
+                            vec!["_"; held.len()].join(", ")
+                        ),
+                    ),
+                    // a misspelled variant would match everything.
+                    None if variants.is_some() && name.starts_with(char::is_uppercase) => {
+                        self.type_error(
+                            *span,
+                            format!("variant `{name}` is not part of enum `{on}`"),
+                        );
+                    }
+                    None => {
+                        let local = Local {
+                            ty: on.clone(),
+                            span: *span,
+                            used: false,
+                            may_be_unused: true,
+                        };
+                        let scope = self.scopes.last_mut();
+                        if scope.is_some_and(|s| s.insert(name.clone(), local).is_some()) {
+                            self.type_error(*span, format!("`{name}` is in this pattern twice"));
+                        }
+                        return pattern.clone();
+                    }
+                }
+                return Pattern::Variant {
+                    name: name.clone(),
+                    sub: Vec::new(),
+                    span: *span,
+                };
+            }
+            Pattern::Variant { name, sub, span } => {
+                let held = find(name);
+                match &held {
+                    Some(held) if held.len() != sub.len() => self.type_error(
+                        *span,
+                        format!(
+                            "variant `{name}` holds {}, and this pattern has {}",
+                            count(held.len(), "value"),
+                            sub.len()
+                        ),
+                    ),
+                    None if variants.is_some() => self.type_error(
+                        *span,
+                        format!("variant `{name}` is not part of enum `{on}`"),
+                    ),
+                    None if *on != QalaType::Unknown => {
+                        self.type_error(*span, format!("`{name}` can't match a `{on}`"));
+                    }
+                    _ => {}
+                }
+                let held = held.unwrap_or_default();
+                let sub = sub
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| self.check_pattern(p, held.get(i).unwrap_or(&QalaType::Unknown)))
+                    .collect();
+                return Pattern::Variant {
+                    name: name.clone(),
+                    sub,
+                    span: *span,
+                };
+            }
+            Pattern::Int { .. } => QalaType::I64,
+            Pattern::Float { .. } => QalaType::F64,
+            Pattern::Byte { .. } => QalaType::Byte,
+            Pattern::Str { .. } => QalaType::Str,
+            Pattern::Bool { .. } => QalaType::Bool,
+        };
+        if variants.is_some() {
+            self.type_error(pattern.span(), "literal pattern cannot match an enum value");
+        } else if literal.join(on).is_none() {
+            self.mismatch(pattern.span(), on.display(), &literal);
+        }
+        pattern.clone()
+    }
+
+    /// a `match` has to have an arm for everything. an arm with a guard doesn't
+    /// count, since the guard can say no.
+    fn check_covered(&mut self, on: &QalaType, arms: &[TypedMatchArm], span: Span) {
+        if matches!(on, QalaType::Unknown | QalaType::Never) {
             return;
         }
-        self.warnings.push(w);
+        let rows: Vec<Vec<&Pattern>> = arms
+            .iter()
+            .filter(|arm| arm.guard.is_none())
+            .map(|arm| vec![&arm.pattern])
+            .collect();
+        let mut missing = Vec::new();
+        match self.variants(on) {
+            Some(variants) => {
+                for (name, held) in &variants {
+                    let rows = narrow(&rows, name, held.len());
+                    if rows.is_empty() {
+                        missing.push(name.clone());
+                    } else {
+                        for case in self.uncovered(&rows, held) {
+                            missing.push(format!("{name}({})", case.join(", ")));
+                        }
+                    }
+                }
+            }
+            None if rows.iter().any(|row| is_catch_all(row[0])) => {}
+            None => missing.push("_".to_string()),
+        }
+        if missing.is_empty() {
+            return;
+        }
+        missing.sort();
+        self.errors.push(match on {
+            QalaType::Named(_) | QalaType::Option(_) | QalaType::Result(..)
+                if self.variants(on).is_some() =>
+            {
+                QalaError::NonExhaustiveMatch {
+                    span,
+                    enum_name: on.display(),
+                    missing,
+                }
+            }
+            _ => QalaError::Type {
+                span,
+                message: format!(
+                    "non-exhaustive match on `{on}`: add an arm for `{}`",
+                    missing.join("` and `")
+                ),
+            },
+        });
     }
 
-    /// is this warning category silenced at the given span's line?
-    fn is_silenced(&self, span: Span, category: &str) -> bool {
-        let line = self.line_index.location(self.src, span.start as usize).0;
-        self.allow
-            .get(&line)
-            .map(|cats| cats.contains(category))
-            .unwrap_or(false)
+    /// examples of values that no row matches. each row is one arm, with a
+    /// pattern for each of the `types`.
+    fn uncovered(&self, rows: &[Vec<&Pattern>], types: &[QalaType]) -> Vec<Vec<String>> {
+        let Some((first, rest)) = types.split_first() else {
+            return if rows.is_empty() {
+                vec![Vec::new()]
+            } else {
+                Vec::new()
+            };
+        };
+        // only look at variants one by one when some arm does.
+        let split = rows.iter().any(|row| !is_catch_all(row[0]));
+        let variants = self.variants(first).filter(|_| split);
+        let Some(variants) = variants else {
+            let rows: Vec<Vec<&Pattern>> = rows
+                .iter()
+                .filter(|row| is_catch_all(row[0]))
+                .map(|row| row[1..].to_vec())
+                .collect();
+            return self
+                .uncovered(&rows, rest)
+                .into_iter()
+                .map(|case| [vec!["_".to_string()], case].concat())
+                .collect();
+        };
+        let mut cases = Vec::new();
+        for (name, held) in &variants {
+            let types: Vec<QalaType> = held.iter().chain(rest).cloned().collect();
+            for mut case in self.uncovered(&narrow(rows, name, held.len()), &types) {
+                let rest = case.split_off(held.len());
+                let case = match case.is_empty() {
+                    true => name.clone(),
+                    false => format!("{name}({})", case.join(", ")),
+                };
+                cases.push([vec![case], rest].concat());
+            }
+            // a few examples are plenty, and there can be very many.
+            if cases.len() > 4 {
+                break;
+            }
+        }
+        cases
+    }
+
+    fn warn_about_guards(&mut self, arms: &[TypedMatchArm], span: Span) {
+        let mut guarded: Vec<Option<&String>> = arms
+            .iter()
+            .filter(|arm| arm.guard.is_some())
+            .filter_map(|arm| match &arm.pattern {
+                Pattern::Variant { name, .. } => Some(Some(name)),
+                Pattern::Binding { .. } => Some(None),
+                _ => None,
+            })
+            .collect();
+        let all = guarded.len();
+        guarded.sort();
+        guarded.dedup();
+        if guarded.len() < all {
+            self.warn(
+                "overlapping_guards",
+                "multiple guarded arms cover the same pattern; only the first that matches will run"
+                    .to_string(),
+                span,
+                None,
+            );
+        }
     }
 }
 
-/// the per-function record pass 3 reads to settle effect inference.
-#[allow(dead_code)]
-struct BodyEffectRecord {
-    /// the intrinsic effect of the body (the union of every non-call
-    /// statement's intrinsic effect set).
-    intrinsic: EffectSet,
-    /// every function this body calls.
-    called: Vec<FnKey>,
-    /// call sites that need an effect-violation check after pass 3 settles.
-    callsites_to_check: Vec<EffectViolationCandidate>,
+/// the arms that still apply once the first value is known to be `variant`,
+/// with the patterns for what it holds in place of the pattern for itself.
+fn narrow<'p>(rows: &[Vec<&'p Pattern>], variant: &str, holds: usize) -> Vec<Vec<&'p Pattern>> {
+    const ANYTHING: Pattern = Pattern::Wildcard {
+        span: Span { start: 0, len: 0 },
+    };
+    rows.iter()
+        .filter_map(|row| {
+            let held: Vec<&Pattern> = match row[0] {
+                Pattern::Wildcard { .. } | Pattern::Binding { .. } => vec![&ANYTHING; holds],
+                // a pattern with the wrong number of values has had its error.
+                Pattern::Variant { name, sub, .. } if name == variant => (0..holds)
+                    .map(|i| sub.get(i).unwrap_or(&ANYTHING))
+                    .collect(),
+                Pattern::Bool { value, .. } if value.to_string() == variant => Vec::new(),
+                _ => return None,
+            };
+            Some(held.into_iter().chain(row[1..].iter().copied()).collect())
+        })
+        .collect()
 }
 
-/// strict type equality: a wildcard `Unknown` does NOT match anything. used
-/// by the `redundant_annotation` warning so a typo's `Unknown` does not
-/// fire the warning by accident.
-fn types_strictly_equal(a: &QalaType, b: &QalaType) -> bool {
-    if matches!(a, QalaType::Unknown) || matches!(b, QalaType::Unknown) {
-        return false;
+fn is_catch_all(pattern: &Pattern) -> bool {
+    matches!(pattern, Pattern::Wildcard { .. } | Pattern::Binding { .. })
+}
+
+impl Method {
+    /// the way it is written in the interface, for the error that asks for an
+    /// effect.
+    fn display(&self) -> String {
+        let params: String = self.params.iter().map(|ty| format!(", {ty}")).collect();
+        let returns = match &self.returns {
+            QalaType::Void => String::new(),
+            ty => format!(" -> {ty}"),
+        };
+        format!("fn {}(self{params}){returns}", self.name)
     }
-    a == b
 }
 
-/// format a method signature as `fn(self) -> R` (zero params) or
-/// `fn(self, P1, P2) -> R` for the `InterfaceNotSatisfied` mismatched
-/// payload. params are the method's param types without the self slot.
-fn format_fn_sig(params: &[QalaType], ret: &QalaType) -> String {
-    if params.is_empty() {
-        format!("fn(self) -> {}", ret.display())
-    } else {
-        let p: Vec<String> = params.iter().map(|t| t.display()).collect();
-        format!("fn(self, {}) -> {}", p.join(", "), ret.display())
+fn signature_text(params: &[QalaType], returns: &QalaType) -> String {
+    let params: String = params.iter().map(|ty| format!(", {ty}")).collect();
+    format!("fn(self{params}) -> {returns}")
+}
+
+fn key_of(d: &ast::FnDecl) -> FnKey {
+    FnKey {
+        type_name: d.type_name.clone(),
+        name: d.name.clone(),
     }
 }
 
-/// one entry in the stdlib signature table.
-#[allow(dead_code)]
-struct StdlibFn {
-    /// `None` for a free function; `Some(T)` for `fn T.method` (e.g.
-    /// `FileHandle.read_all`).
-    type_name: Option<String>,
-    /// the function name.
-    name: String,
-    /// parameter types (or sentinels for the virtual generics).
-    params: Vec<QalaType>,
-    /// return type.
-    ret_ty: QalaType,
-    /// the function's effect.
-    effect: EffectSet,
-    /// true for virtual-generic functions (`len`, `push`, `pop`, `type_of`,
-    /// `map`, `filter`, `reduce`, `Ok`, `Err`, `Some`, `None`). the
-    /// call-site checker accepts any concrete instantiation.
-    is_generic: bool,
+fn free(name: &str) -> FnKey {
+    FnKey {
+        type_name: None,
+        name: name.to_string(),
+    }
 }
 
-/// scan the source for `// qala: allow(...)` line directives, returning a
-/// map from 1-based line number to the set of silenced categories.
-///
-/// the directive must be the SOLE non-whitespace content on its source
-/// line (open question 1). it applies to the FOLLOWING line. trailing
-/// whitespace inside the comment is tolerated; trailing non-whitespace
-/// content is not (the directive is rejected). multiple categories per
-/// directive are accepted, comma-separated, with arbitrary whitespace
-/// between them.
-///
-/// the result map uses `BTreeSet<String>` over the categories (not
-/// `HashSet`) so the data type is defensively deterministic even though
-/// the typechecker only `contains()`-checks it.
+fn direct_call(key: FnKey, args: Vec<TypedExpr>, returns: QalaType, span: Span) -> TypedExpr {
+    TypedExpr::Call {
+        callee: Box::new(TypedExpr::Function {
+            key,
+            ty: QalaType::Unknown,
+            span,
+        }),
+        args,
+        ty: returns,
+        span,
+    }
+}
+
+/// when a call in a chain over several lines fails, it is on the line with the
+/// function's name.
+fn on_line_of(name: Span, mut call: TypedExpr) -> TypedExpr {
+    if let TypedExpr::Call { callee, .. } = &mut call
+        && let TypedExpr::Function { span, .. } = &mut **callee
+    {
+        *span = name;
+    }
+    call
+}
+
+fn is_builtin_variant(name: &str) -> bool {
+    matches!(name, "Some" | "None" | "Ok" | "Err")
+}
+
+fn is_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Int { .. }
+        | Expr::Float { .. }
+        | Expr::Byte { .. }
+        | Expr::Str { .. }
+        | Expr::Bool { .. } => true,
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            operand,
+            ..
+        } => matches!(**operand, Expr::Int { .. } | Expr::Float { .. }),
+        _ => false,
+    }
+}
+
+/// `1 argument`, `2 arguments`.
+fn count(n: usize, what: &str) -> String {
+    let s = if n == 1 { "" } else { "s" };
+    format!("{n} {what}{s}")
+}
+
+/// parameters and result of the built-ins that take one set of types.
+fn fixed_types(name: &str) -> Option<(Vec<QalaType>, QalaType)> {
+    use QalaType::*;
+    Some(match name {
+        "print" | "println" => (vec![Str], Void),
+        "sqrt" => (vec![F64], F64),
+        "assert" => (vec![Bool], Void),
+        "open" => (vec![Str], FileHandle),
+        "close" => (vec![FileHandle], Void),
+        _ => return None,
+    })
+}
+
+/// the lines that asked not to hear about some warnings.
+/// `// qala: allow(unused_var, shadowed_var)` on a line of its own covers the
+/// line below it.
 fn scan_allow_directives(src: &str) -> HashMap<usize, BTreeSet<String>> {
     let mut out: HashMap<usize, BTreeSet<String>> = HashMap::new();
     for (idx, line) in src.lines().enumerate() {
@@ -3299,1540 +3072,260 @@ fn scan_allow_directives(src: &str) -> HashMap<usize, BTreeSet<String>> {
     out
 }
 
-/// look up a callee's effect in the stdlib table by FnKey. returns `None`
-/// if the key does not name a stdlib function. used by pass 3 when a
-/// called name was not found in the user symbol table.
-fn stdlib_effect(key: &FnKey) -> Option<EffectSet> {
-    let stdlib = stdlib_signatures();
-    for entry in stdlib.iter() {
-        if entry.type_name == key.type_name && entry.name == key.name {
-            return Some(entry.effect);
-        }
-    }
-    None
-}
-
-/// the hardcoded stdlib signature table. a name that is not listed here
-/// (a `parse_int`-shaped helper, say) is defined as a user function by the
-/// test fixtures that need it.
-fn stdlib_signatures() -> Vec<StdlibFn> {
-    vec![
-        StdlibFn {
-            type_name: None,
-            name: "print".to_string(),
-            params: vec![QalaType::Str],
-            ret_ty: QalaType::Void,
-            effect: EffectSet::io(),
-            is_generic: false,
-        },
-        StdlibFn {
-            type_name: None,
-            name: "println".to_string(),
-            params: vec![QalaType::Str],
-            ret_ty: QalaType::Void,
-            effect: EffectSet::io(),
-            is_generic: false,
-        },
-        StdlibFn {
-            type_name: None,
-            name: "sqrt".to_string(),
-            params: vec![QalaType::F64],
-            ret_ty: QalaType::F64,
-            effect: EffectSet::pure(),
-            is_generic: false,
-        },
-        StdlibFn {
-            type_name: None,
-            name: "abs".to_string(),
-            // generic: accepts i64 or f64; resolve_generic_return_ty
-            // returns the actual argument type so abs(-3) -> i64 and
-            // abs(1.5) -> f64 both typecheck correctly.
-            params: vec![QalaType::Unknown],
-            ret_ty: QalaType::Unknown,
-            effect: EffectSet::pure(),
-            is_generic: true,
-        },
-        StdlibFn {
-            type_name: None,
-            name: "assert".to_string(),
-            params: vec![QalaType::Bool],
-            ret_ty: QalaType::Void,
-            effect: EffectSet::panic(),
-            is_generic: false,
-        },
-        StdlibFn {
-            type_name: None,
-            name: "len".to_string(),
-            params: vec![QalaType::Array(Box::new(QalaType::Unknown), None)],
-            ret_ty: QalaType::I64,
-            effect: EffectSet::pure(),
-            is_generic: true,
-        },
-        StdlibFn {
-            type_name: None,
-            name: "push".to_string(),
-            params: vec![
-                QalaType::Array(Box::new(QalaType::Unknown), None),
-                QalaType::Unknown,
-            ],
-            ret_ty: QalaType::Void,
-            effect: EffectSet::alloc(),
-            is_generic: true,
-        },
-        StdlibFn {
-            type_name: None,
-            name: "pop".to_string(),
-            params: vec![QalaType::Array(Box::new(QalaType::Unknown), None)],
-            ret_ty: QalaType::Option(Box::new(QalaType::Unknown)),
-            effect: EffectSet::alloc(),
-            is_generic: true,
-        },
-        StdlibFn {
-            type_name: None,
-            name: "type_of".to_string(),
-            params: vec![QalaType::Unknown],
-            ret_ty: QalaType::Str,
-            effect: EffectSet::pure(),
-            is_generic: true,
-        },
-        StdlibFn {
-            type_name: None,
-            name: "open".to_string(),
-            params: vec![QalaType::Str],
-            ret_ty: QalaType::FileHandle,
-            effect: EffectSet::io(),
-            is_generic: false,
-        },
-        StdlibFn {
-            type_name: None,
-            name: "close".to_string(),
-            params: vec![QalaType::FileHandle],
-            ret_ty: QalaType::Void,
-            effect: EffectSet::io(),
-            is_generic: false,
-        },
-        StdlibFn {
-            type_name: None,
-            name: "map".to_string(),
-            params: vec![
-                QalaType::Array(Box::new(QalaType::Unknown), None),
-                QalaType::Function {
-                    params: vec![QalaType::Unknown],
-                    returns: Box::new(QalaType::Unknown),
-                },
-            ],
-            ret_ty: QalaType::Array(Box::new(QalaType::Unknown), None),
-            effect: EffectSet::pure(),
-            is_generic: true,
-        },
-        StdlibFn {
-            type_name: None,
-            name: "filter".to_string(),
-            params: vec![
-                QalaType::Array(Box::new(QalaType::Unknown), None),
-                QalaType::Function {
-                    params: vec![QalaType::Unknown],
-                    returns: Box::new(QalaType::Bool),
-                },
-            ],
-            ret_ty: QalaType::Array(Box::new(QalaType::Unknown), None),
-            effect: EffectSet::pure(),
-            is_generic: true,
-        },
-        StdlibFn {
-            type_name: None,
-            name: "reduce".to_string(),
-            params: vec![
-                QalaType::Array(Box::new(QalaType::Unknown), None),
-                QalaType::Unknown,
-                QalaType::Function {
-                    params: vec![QalaType::Unknown, QalaType::Unknown],
-                    returns: Box::new(QalaType::Unknown),
-                },
-            ],
-            ret_ty: QalaType::Unknown,
-            effect: EffectSet::pure(),
-            is_generic: true,
-        },
-        // FileHandle.read_all -- the only stdlib method in v1.
-        StdlibFn {
-            type_name: Some("FileHandle".to_string()),
-            name: "read_all".to_string(),
-            params: vec![],
-            ret_ty: QalaType::Result(Box::new(QalaType::Str), Box::new(QalaType::Str)),
-            effect: EffectSet::io(),
-            is_generic: false,
-        },
-    ]
-}
-
-/// resolve a `TypeExpr` to a [`QalaType`] without emitting errors. used by
-/// [`Checker::check_item`] when re-materialising types onto the typed AST
-/// from the already-populated symbol table; the collection pass already
-/// surfaced any `UnknownType` faults, so a duplicate emit here would
-/// double-count.
-fn resolve_type_silent(ty: &ast::TypeExpr, symbols: &SymbolTable) -> QalaType {
-    match ty {
-        ast::TypeExpr::Primitive { kind, .. } => QalaType::from_prim_type(kind),
-        ast::TypeExpr::Named { name, .. } => {
-            if name == "FileHandle" {
-                return QalaType::FileHandle;
-            }
-            if symbols.structs.contains_key(name)
-                || symbols.enums.contains_key(name)
-                || symbols.interfaces.contains_key(name)
-            {
-                return QalaType::Named(Symbol(name.clone()));
-            }
-            QalaType::Unknown
-        }
-        ast::TypeExpr::Array { elem, size, .. } => QalaType::Array(
-            Box::new(resolve_type_silent(elem, symbols)),
-            Some(*size as usize),
-        ),
-        ast::TypeExpr::DynArray { elem, .. } => {
-            QalaType::Array(Box::new(resolve_type_silent(elem, symbols)), None)
-        }
-        ast::TypeExpr::Tuple { elems, .. } => QalaType::Tuple(
-            elems
-                .iter()
-                .map(|e| resolve_type_silent(e, symbols))
-                .collect(),
-        ),
-        ast::TypeExpr::Fn { params, ret, .. } => QalaType::Function {
-            params: params
-                .iter()
-                .map(|p| resolve_type_silent(p, symbols))
-                .collect(),
-            returns: Box::new(resolve_type_silent(ret, symbols)),
-        },
-        ast::TypeExpr::Generic { name, args, .. } => {
-            if name == "Result" && args.len() == 2 {
-                return QalaType::Result(
-                    Box::new(resolve_type_silent(&args[0], symbols)),
-                    Box::new(resolve_type_silent(&args[1], symbols)),
-                );
-            }
-            if name == "Option" && args.len() == 1 {
-                return QalaType::Option(Box::new(resolve_type_silent(&args[0], symbols)));
-            }
-            QalaType::Unknown
-        }
-    }
-}
-
-// ---- tests -----------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::lexer::Lexer;
     use crate::parser::Parser;
 
-    /// lex, parse, then typecheck. the common entry point for inline tests.
-    fn check(src: &str) -> (typed_ast::TypedAst, Vec<QalaError>, Vec<QalaWarning>) {
-        let tokens = Lexer::tokenize(src).expect("lex");
-        let ast = Parser::parse(&tokens).expect("parse");
-        check_program(&ast, src)
+    /// everything the checker says about a program, errors first.
+    fn said(src: &str) -> Vec<String> {
+        let ast = Parser::parse(&Lexer::tokenize(src).expect(src)).expect(src);
+        let checked = check(&ast, src);
+        let errors = checked.errors.iter().map(QalaError::message);
+        let warnings = checked.warnings.iter().map(|w| w.message.clone());
+        errors.chain(warnings).collect()
     }
 
-    /// like [`check`] but panics on any error. handy for the "happy-path"
-    /// tests where the expected outcome is "no errors".
-    #[allow(dead_code)]
-    fn check_ok(src: &str) -> typed_ast::TypedAst {
-        let (typed, errors, _) = check(src);
-        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
-        typed
-    }
-
-    #[test]
-    fn collect_empty_program() {
-        let (typed, errors, warnings) = check("");
-        assert!(typed.is_empty());
-        assert!(errors.is_empty());
-        assert!(warnings.is_empty());
-    }
-
-    #[test]
-    fn collect_single_fn() {
-        let src = "fn main() is io { }";
-        let (typed, errors, warnings) = check(src);
-        assert!(errors.is_empty(), "{errors:?}");
-        assert!(warnings.is_empty(), "{warnings:?}");
-        assert_eq!(typed.len(), 1);
-        match &typed[0] {
-            typed_ast::TypedItem::Fn(f) => {
-                assert_eq!(f.name, "main");
-                assert_eq!(f.ret_ty, QalaType::Void);
-                assert_eq!(f.effect, EffectSet::io());
-            }
-            _ => panic!("expected Fn, got {:?}", typed[0]),
+    /// the programs in `tests/programs` are the place for anything that runs.
+    /// these are too small to be worth a file each.
+    fn all_said(table: &[(&str, &[&str])]) {
+        for (src, expected) in table {
+            assert_eq!(said(src), *expected, "{src}");
         }
     }
 
     #[test]
-    fn collect_struct_with_two_fields() {
-        let src = "struct A { x: i64, y: bool }";
-        let (typed, errors, _) = check(src);
-        assert!(errors.is_empty(), "{errors:?}");
-        assert_eq!(typed.len(), 1);
-        match &typed[0] {
-            typed_ast::TypedItem::Struct(s) => {
-                assert_eq!(s.name, "A");
-                assert_eq!(s.fields.len(), 2);
-                assert_eq!(s.fields[0].name, "x");
-                assert_eq!(s.fields[0].ty, QalaType::I64);
-                assert_eq!(s.fields[1].name, "y");
-                assert_eq!(s.fields[1].ty, QalaType::Bool);
-            }
-            _ => panic!("expected Struct"),
-        }
-    }
-
-    #[test]
-    fn collect_enum_with_three_variants() {
-        let src = "enum Shape { Circle(f64), Rect(f64, f64), Triangle }";
-        let (typed, errors, _) = check(src);
-        assert!(errors.is_empty(), "{errors:?}");
-        match &typed[0] {
-            typed_ast::TypedItem::Enum(e) => {
-                assert_eq!(e.name, "Shape");
-                assert_eq!(e.variants.len(), 3);
-                assert_eq!(e.variants[0].name, "Circle");
-                assert_eq!(e.variants[0].fields, vec![QalaType::F64]);
-                assert_eq!(e.variants[1].name, "Rect");
-                assert_eq!(e.variants[1].fields, vec![QalaType::F64, QalaType::F64]);
-                assert_eq!(e.variants[2].name, "Triangle");
-                assert!(e.variants[2].fields.is_empty());
-            }
-            _ => panic!("expected Enum"),
-        }
-    }
-
-    #[test]
-    fn collect_interface_with_one_method() {
-        let src = "interface Printable { fn to_string(self) -> str }";
-        let (typed, errors, _) = check(src);
-        assert!(errors.is_empty(), "{errors:?}");
-        match &typed[0] {
-            typed_ast::TypedItem::Interface(i) => {
-                assert_eq!(i.name, "Printable");
-                assert_eq!(i.methods.len(), 1);
-                assert_eq!(i.methods[0].name, "to_string");
-                assert_eq!(i.methods[0].ret_ty, QalaType::Str);
-            }
-            _ => panic!("expected Interface"),
-        }
-    }
-
-    #[test]
-    fn collect_struct_with_unknown_field_type() {
-        let src = "struct A { x: Nope }";
-        let (_, errors, _) = check(src);
-        assert_eq!(errors.len(), 1);
-        match &errors[0] {
-            QalaError::UnknownType { name, .. } => {
-                assert_eq!(name, "Nope");
-            }
-            other => panic!("expected UnknownType, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn collect_recursive_struct_self_loop() {
-        let src = "struct A { x: A }";
-        let (_, errors, _) = check(src);
-        let cycle_errors: Vec<&QalaError> = errors
-            .iter()
-            .filter(|e| matches!(e, QalaError::RecursiveStructByValue { .. }))
-            .collect();
-        assert_eq!(
-            cycle_errors.len(),
-            1,
-            "expected exactly one cycle error: {errors:?}"
-        );
-        match cycle_errors[0] {
-            QalaError::RecursiveStructByValue { path, .. } => {
-                assert_eq!(path, &vec!["A".to_string(), "A".to_string()]);
-            }
-            _ => unreachable!(),
-        }
-    }
-
-    #[test]
-    fn collect_recursive_struct_mutual() {
-        let src = "struct A { x: B } struct B { y: A }";
-        let (_, errors, _) = check(src);
-        let cycle_errors: Vec<&QalaError> = errors
-            .iter()
-            .filter(|e| matches!(e, QalaError::RecursiveStructByValue { .. }))
-            .collect();
-        assert_eq!(cycle_errors.len(), 1, "expected one cycle: {errors:?}");
-        match cycle_errors[0] {
-            QalaError::RecursiveStructByValue { path, .. } => {
-                // head is alphabetically smallest -> "A".
-                assert_eq!(
-                    path,
-                    &vec!["A".to_string(), "B".to_string(), "A".to_string()]
-                );
-            }
-            _ => unreachable!(),
-        }
-    }
-
-    #[test]
-    fn collect_dynamic_array_self_reference_is_not_a_cycle() {
-        // `[A]` is by reference logically; no cycle.
-        let src = "struct A { xs: [A] }";
-        let (_, errors, _) = check(src);
-        let cycle_errors: Vec<&QalaError> = errors
-            .iter()
-            .filter(|e| matches!(e, QalaError::RecursiveStructByValue { .. }))
-            .collect();
-        assert!(cycle_errors.is_empty(), "no cycle expected: {errors:?}");
-    }
-
-    #[test]
-    fn collect_tuple_self_reference_is_a_cycle() {
-        // `(A, i64)` carries A by value.
-        let src = "struct A { x: (A, i64) }";
-        let (_, errors, _) = check(src);
-        let cycle_errors: Vec<&QalaError> = errors
-            .iter()
-            .filter(|e| matches!(e, QalaError::RecursiveStructByValue { .. }))
-            .collect();
-        assert_eq!(cycle_errors.len(), 1, "expected cycle: {errors:?}");
-    }
-
-    #[test]
-    fn collect_fn_with_unknown_param_type() {
-        let src = "fn f(x: Nope) -> i64 is pure { return 0 }";
-        let (_, errors, _) = check(src);
-        let unknown_errors: Vec<&QalaError> = errors
-            .iter()
-            .filter(|e| matches!(e, QalaError::UnknownType { .. }))
-            .collect();
-        assert!(!unknown_errors.is_empty());
-    }
-
-    #[test]
-    fn collect_duplicate_struct_definition() {
-        let src = "struct A { x: i64 } struct A { y: bool }";
-        let (_, errors, _) = check(src);
-        // exactly one duplicate-error.
-        let dup: Vec<&QalaError> = errors
-            .iter()
-            .filter(
-                |e| matches!(e, QalaError::Type { message, .. } if message.contains("duplicate")),
-            )
-            .collect();
-        assert_eq!(dup.len(), 1, "{errors:?}");
-    }
-
-    #[test]
-    fn collect_errors_are_sorted_by_span() {
-        // a program that emits errors out of source order. duplicate-struct
-        // and the unknown field type are both reported; the resulting errors
-        // vec is sorted by span.start.
-        let src = "struct A { x: Nope } struct A { y: i64 }";
-        let (_, errors, _) = check(src);
-        // span.start should be non-decreasing.
-        let starts: Vec<u32> = errors.iter().map(|e| e.span().start).collect();
-        let mut sorted = starts.clone();
-        sorted.sort();
-        assert_eq!(
-            starts, sorted,
-            "errors not sorted by span.start: {errors:?}"
-        );
-    }
-
-    // ---- pass 2: bidirectional type checking -------------------------------
-
-    #[test]
-    fn infer_local_let_types() {
-        // let x = 42 -> x: i64.
-        let src = "fn main() is io { let x = 42; println(\"hi\") }";
-        let (_, errors, _) = check(src);
-        // unused-var on x is expected since it is not read.
-        let type_errors: Vec<&QalaError> = errors
-            .iter()
-            .filter(|e| !matches!(e, QalaError::UndefinedName { .. }))
-            .collect();
-        assert!(type_errors.is_empty(), "{errors:?}");
-    }
-
-    #[test]
-    fn let_with_wrong_annotation_emits_type_mismatch() {
-        // let x: i64 = "hello" -> TypeMismatch at the rhs span.
-        let src = "fn main() is io { let x: i64 = \"hello\"; println(\"\") }";
-        let (_, errors, _) = check(src);
-        let mismatch: Vec<&QalaError> = errors
-            .iter()
-            .filter(|e| matches!(e, QalaError::TypeMismatch { .. }))
-            .collect();
-        assert!(!mismatch.is_empty(), "expected TypeMismatch in {errors:?}");
-    }
-
-    #[test]
-    fn redundant_annotation_warns() {
-        // let x: i64 = 42 fires `redundant_annotation`.
-        let src = "fn main() is io { let x: i64 = 42; println(\"{x}\") }";
-        let (_, errors, warnings) = check(src);
-        assert!(errors.is_empty(), "{errors:?}");
-        let red: Vec<&QalaWarning> = warnings
-            .iter()
-            .filter(|w| w.category == "redundant_annotation")
-            .collect();
-        assert_eq!(red.len(), 1, "{warnings:?}");
-        assert!(
-            red[0].message.contains("redundant type annotation"),
-            "{red:?}"
-        );
-    }
-
-    #[test]
-    fn undefined_name_in_initializer_emits_one_error() {
-        let src = "fn main() is io { let x = nope; println(\"\") }";
-        let (_, errors, _) = check(src);
-        let undef: Vec<&QalaError> = errors
-            .iter()
-            .filter(|e| matches!(e, QalaError::UndefinedName { name, .. } if name == "nope"))
-            .collect();
-        assert_eq!(undef.len(), 1, "{errors:?}");
-    }
-
-    #[test]
-    fn arg_type_mismatch_message() {
-        // a fn declared with -> str whose body's trailing value is an i64.
-        let src = "fn f(x: i64) -> str is pure { x }";
-        let (_, errors, _) = check(src);
-        let mismatch: Vec<&QalaError> = errors
-            .iter()
-            .filter(|e| matches!(e, QalaError::TypeMismatch { .. }))
-            .collect();
-        assert!(!mismatch.is_empty(), "expected TypeMismatch in {errors:?}");
-        match mismatch[0] {
-            QalaError::TypeMismatch {
-                expected, found, ..
-            } => {
-                assert_eq!(expected, "str");
-                assert_eq!(found, "i64");
-            }
-            _ => unreachable!(),
-        }
-    }
-
-    #[test]
-    fn missing_return_at_last_expr() {
-        // a non-void fn whose body has no trailing value and no return stmt.
-        let src = "fn f() -> i64 is pure { }";
-        let (_, errors, _) = check(src);
-        let missing: Vec<&QalaError> = errors
-            .iter()
-            .filter(|e| matches!(e, QalaError::MissingReturn { .. }))
-            .collect();
-        assert_eq!(missing.len(), 1, "{errors:?}");
-    }
-
-    #[test]
-    fn fn_with_correct_trailing_value_passes() {
-        let src = "fn f(x: i64) -> i64 is pure { x }";
-        let (_, errors, _) = check(src);
-        assert!(errors.is_empty(), "{errors:?}");
-    }
-
-    #[test]
-    fn fn_with_explicit_return_passes() {
-        let src = "fn f(x: i64) -> i64 is pure { return x }";
-        let (_, errors, _) = check(src);
-        assert!(errors.is_empty(), "{errors:?}");
-    }
-
-    #[test]
-    fn fn_return_with_wrong_type() {
-        let src = "fn f(x: i64) -> i64 is pure { return \"oops\" }";
-        let (_, errors, _) = check(src);
-        let mismatch: Vec<&QalaError> = errors
-            .iter()
-            .filter(|e| matches!(e, QalaError::TypeMismatch { .. }))
-            .collect();
-        assert!(!mismatch.is_empty(), "{errors:?}");
-    }
-
-    #[test]
-    fn or_fallback_typechecks_success() {
-        // x: Option<i64> or i64 -> i64.
-        let src = r#"
-            fn lookup() -> Option<i64> is pure { return Some(1) }
-            fn main() is io {
-                let r = lookup() or 0
-                println("{r}")
-            }
-        "#;
-        let (_, errors, _) = check(src);
-        let mismatch: Vec<&QalaError> = errors
-            .iter()
-            .filter(|e| matches!(e, QalaError::TypeMismatch { .. }))
-            .collect();
-        assert!(mismatch.is_empty(), "{errors:?}");
-    }
-
-    #[test]
-    fn or_fallback_wrong_type_errors_at_fallback() {
-        let src = r#"
-            fn lookup() -> Option<i64> is pure { return Some(1) }
-            fn main() is io {
-                let r = lookup() or "oops"
-                println("{r}")
-            }
-        "#;
-        let (_, errors, _) = check(src);
-        let mismatch: Vec<&QalaError> = errors
-            .iter()
-            .filter(|e| matches!(e, QalaError::TypeMismatch { .. }))
-            .collect();
-        assert!(!mismatch.is_empty(), "{errors:?}");
-    }
-
-    #[test]
-    fn question_legal_inside_result_fn() {
-        let src = r#"
-            fn parse_int(s: str) -> Result<i64, str> is pure { return Ok(0) }
-            fn f(s: str) -> Result<i64, str> is pure {
-                let x = parse_int(s)?
-                return Ok(x)
-            }
-        "#;
-        let (_, errors, _) = check(src);
-        let redundant: Vec<&QalaError> = errors
-            .iter()
-            .filter(|e| matches!(e, QalaError::RedundantQuestionOperator { .. }))
-            .collect();
-        assert!(redundant.is_empty(), "{errors:?}");
-    }
-
-    #[test]
-    fn question_in_non_result_fn_errors() {
-        let src = r#"
-            fn parse_int(s: str) -> Result<i64, str> is pure { return Ok(0) }
-            fn f(s: str) -> i64 is pure {
-                let x = parse_int(s)?
-                return x
-            }
-        "#;
-        let (_, errors, _) = check(src);
-        let redundant: Vec<&QalaError> = errors
-            .iter()
-            .filter(|e| matches!(e, QalaError::RedundantQuestionOperator { .. }))
-            .collect();
-        assert_eq!(redundant.len(), 1, "{errors:?}");
-    }
-
-    #[test]
-    fn struct_literal_unknown_field_errors() {
-        let src = r#"
-            struct Point { x: i64, y: i64 }
-            fn main() is io {
-                let p = Point { x: 1, z: 2 }
-                println("ok")
-            }
-        "#;
-        let (_, errors, _) = check(src);
-        // expect a missing-field error AND a no-such-field error.
-        let type_errors: Vec<&QalaError> = errors
-            .iter()
-            .filter(|e| matches!(e, QalaError::Type { .. }))
-            .collect();
-        assert!(type_errors.len() >= 2, "{errors:?}");
-    }
-
-    #[test]
-    fn method_call_resolves_user_method() {
-        let src = r#"
-            struct Point { x: f64, y: f64 }
-            fn Point.distance(self) -> f64 is pure { return 0.0 }
-            fn main() is io {
-                let p = Point { x: 1.0, y: 2.0 }
-                let d = p.distance()
-                println("{d}")
-            }
-        "#;
-        let (_, errors, _) = check(src);
-        assert!(errors.is_empty(), "{errors:?}");
-    }
-
-    #[test]
-    fn index_into_fixed_array_types_to_elem() {
-        let src = r#"
-            fn main() is io {
-                let arr = [1, 2, 3]
-                let v = arr[0]
-                println("{v}")
-            }
-        "#;
-        let (_, errors, _) = check(src);
-        assert!(errors.is_empty(), "{errors:?}");
-    }
-
-    #[test]
-    fn index_with_string_errors() {
-        let src = r#"
-            fn main() is io {
-                let arr = [1, 2, 3]
-                let v = arr["x"]
-                println("{v}")
-            }
-        "#;
-        let (_, errors, _) = check(src);
-        let mismatch: Vec<&QalaError> = errors
-            .iter()
-            .filter(|e| matches!(e, QalaError::TypeMismatch { .. }))
-            .collect();
-        assert!(!mismatch.is_empty(), "{errors:?}");
-    }
-
-    #[test]
-    fn pipeline_with_unary_callee_types_through() {
-        let src = r#"
-            fn double(x: i64) -> i64 is pure { return x * 2 }
-            fn main() is io {
-                let r = 5 |> double
-                println("{r}")
-            }
-        "#;
-        let (_, errors, _) = check(src);
-        assert!(errors.is_empty(), "{errors:?}");
-    }
-
-    #[test]
-    fn interpolation_resolves_inner_expression() {
-        let src = r#"
-            fn main() is io {
-                let name = "world"
-                println("hello, {name}!")
-            }
-        "#;
-        let (_, errors, _) = check(src);
-        assert!(errors.is_empty(), "{errors:?}");
-    }
-
-    #[test]
-    fn binary_arithmetic_on_matching_types_passes() {
-        let src = r#"
-            fn add(a: i64, b: i64) -> i64 is pure { return a + b }
-        "#;
-        let (_, errors, _) = check(src);
-        assert!(errors.is_empty(), "{errors:?}");
-    }
-
-    #[test]
-    fn binary_arithmetic_on_mismatched_types_errors() {
-        let src = r#"
-            fn bad(a: i64, b: str) -> i64 is pure { return a + b }
-        "#;
-        let (_, errors, _) = check(src);
-        let mismatch: Vec<&QalaError> = errors
-            .iter()
-            .filter(|e| matches!(e, QalaError::TypeMismatch { .. }))
-            .collect();
-        assert!(!mismatch.is_empty(), "{errors:?}");
-    }
-
-    #[test]
-    fn comparison_returns_bool() {
-        let src = r#"
-            fn lt(a: i64, b: i64) -> bool is pure { return a < b }
-        "#;
-        let (_, errors, _) = check(src);
-        assert!(errors.is_empty(), "{errors:?}");
-    }
-
-    #[test]
-    fn boolean_ops_require_bool_operands() {
-        let src = r#"
-            fn bad() -> bool is pure { return 1 && 2 }
-        "#;
-        let (_, errors, _) = check(src);
-        let mismatch: Vec<&QalaError> = errors
-            .iter()
-            .filter(|e| matches!(e, QalaError::TypeMismatch { .. }))
-            .collect();
-        // two bool mismatches (lhs and rhs).
-        assert!(mismatch.len() >= 2, "{errors:?}");
-    }
-
-    #[test]
-    fn unreachable_after_return_warns_once() {
-        // `return` is followed by `let`, a statement-head keyword, so the
-        // parser treats the return as bare and the `let` as a separate
-        // statement -- which then triggers the unreachable_code warning.
-        let src = r#"
-            fn main() is io {
-                return
-                let x = 1
-            }
-        "#;
-        let (_, _, warnings) = check(src);
-        let unreach: Vec<&QalaWarning> = warnings
-            .iter()
-            .filter(|w| w.category == "unreachable_code")
-            .collect();
-        assert_eq!(unreach.len(), 1, "{warnings:?}");
-    }
-
-    // ---- effect fixed-point + exhaustiveness + interfaces -----------------
-
-    #[test]
-    fn pure_add_function_has_no_effect_errors() {
-        let src = "fn add(a: i64, b: i64) -> i64 is pure { a + b }";
-        let (_, errors, _) = check(src);
-        assert!(errors.is_empty(), "{errors:?}");
-    }
-
-    #[test]
-    fn pure_calls_io_errors_with_hint() {
-        let src = r#"
-            fn shout(msg: str) is pure {
-                println(msg)
-            }
-        "#;
-        let (_, errors, _) = check(src);
-        let viol: Vec<&QalaError> = errors
-            .iter()
-            .filter(|e| matches!(e, QalaError::EffectViolation { .. }))
-            .collect();
-        assert_eq!(viol.len(), 1, "{errors:?}");
-        match viol[0] {
-            QalaError::EffectViolation {
-                caller,
-                caller_effect,
-                callee,
-                callee_effect,
-                ..
-            } => {
-                assert_eq!(caller, "shout");
-                assert_eq!(caller_effect, "pure");
-                assert_eq!(callee, "println");
-                assert_eq!(callee_effect, "io");
-            }
-            _ => unreachable!(),
-        }
-    }
-
-    #[test]
-    fn unannotated_caller_inherits_io_effect() {
-        let src = r#"
-            fn echo(msg: str) {
-                println(msg)
-            }
-        "#;
-        let (typed, errors, _) = check(src);
-        assert!(errors.is_empty(), "{errors:?}");
-        // typed effect on `echo` is filled by pass 3.
-        // (the inferred_effect goes into FnInfo; the TypedFnDecl carries the
-        // annotated_effect, which is None here -> pure(). that is acceptable
-        // for the AST view in v1; pass 3 only validates annotated functions.)
-        assert!(matches!(&typed[0], typed_ast::TypedItem::Fn(_)));
-    }
-
-    #[test]
-    fn mutual_recursion_effects_converge() {
-        // a calls b, b calls a, both unannotated. no errors; the fixed
-        // point converges. (b has a println; both inferred to io but no
-        // annotation to violate.)
-        let src = r#"
-            fn a(n: i64) -> i64 {
-                if n == 0 { return 0 }
-                return b(n - 1)
-            }
-            fn b(n: i64) -> i64 {
-                if n == 0 { return 0 }
-                println("b")
-                return a(n - 1)
-            }
-        "#;
-        let (_, errors, _) = check(src);
-        let viol: Vec<&QalaError> = errors
-            .iter()
-            .filter(|e| matches!(e, QalaError::EffectViolation { .. }))
-            .collect();
-        assert!(
-            viol.is_empty(),
-            "no annotated callers; no violations: {errors:?}"
-        );
-    }
-
-    #[test]
-    fn match_missing_variants_listed() {
-        let src = r#"
-            enum Shape { Circle(f64), Rect(f64, f64), Triangle }
-            fn area(s: Shape) -> f64 is pure {
-                match s {
-                    Circle(r) => r,
-                    Rect(w, h) => w * h,
-                }
-            }
-        "#;
-        let (_, errors, _) = check(src);
-        let nonex: Vec<&QalaError> = errors
-            .iter()
-            .filter(|e| matches!(e, QalaError::NonExhaustiveMatch { .. }))
-            .collect();
-        assert_eq!(nonex.len(), 1, "{errors:?}");
-        match nonex[0] {
-            QalaError::NonExhaustiveMatch {
-                enum_name, missing, ..
-            } => {
-                assert_eq!(enum_name, "Shape");
-                assert_eq!(missing, &vec!["Triangle".to_string()]);
-            }
-            _ => unreachable!(),
-        }
-    }
-
-    #[test]
-    fn match_with_wildcard_is_exhaustive() {
-        let src = r#"
-            enum Shape { Circle(f64), Rect(f64, f64), Triangle }
-            fn area(s: Shape) -> f64 is pure {
-                match s {
-                    Circle(r) => r,
-                    _ => 0.0,
-                }
-            }
-        "#;
-        let (_, errors, _) = check(src);
-        let nonex: Vec<&QalaError> = errors
-            .iter()
-            .filter(|e| matches!(e, QalaError::NonExhaustiveMatch { .. }))
-            .collect();
-        assert!(nonex.is_empty(), "{errors:?}");
-    }
-
-    #[test]
-    fn match_with_all_variants_is_exhaustive() {
-        let src = r#"
-            enum Shape { Circle(f64), Rect(f64, f64), Triangle }
-            fn area(s: Shape) -> f64 is pure {
-                match s {
-                    Circle(r) => r,
-                    Rect(w, h) => w * h,
-                    Triangle => 0.0,
-                }
-            }
-        "#;
-        let (_, errors, _) = check(src);
-        let nonex: Vec<&QalaError> = errors
-            .iter()
-            .filter(|e| matches!(e, QalaError::NonExhaustiveMatch { .. }))
-            .collect();
-        assert!(nonex.is_empty(), "{errors:?}");
-    }
-
-    #[test]
-    fn overlapping_guards_warn() {
-        // multiple Binding patterns with guards.
-        let src = r#"
-            fn classify(v: i64) -> str is pure {
-                match v {
-                    x if x > 0 => "pos",
-                    x if x > 10 => "big",
-                    _ => "other",
-                }
-            }
-        "#;
-        let (_, _, warnings) = check(src);
-        let over: Vec<&QalaWarning> = warnings
-            .iter()
-            .filter(|w| w.category == "overlapping_guards")
-            .collect();
-        assert_eq!(over.len(), 1, "{warnings:?}");
-    }
-
-    #[test]
-    fn variant_not_in_enum_errors() {
-        let src = r#"
-            enum Shape { Circle(f64) }
-            fn f(s: Shape) -> f64 is pure {
-                match s {
-                    Square(x) => x,
-                    _ => 0.0,
-                }
-            }
-        "#;
-        let (_, errors, _) = check(src);
-        let type_errors: Vec<&QalaError> = errors
-            .iter()
-            .filter(|e| matches!(e, QalaError::Type { message, .. } if message.contains("Square")))
-            .collect();
-        assert!(!type_errors.is_empty(), "{errors:?}");
-    }
-
-    #[test]
-    fn interface_satisfied_structurally() {
-        let src = r#"
-            interface Printable { fn to_string(self) -> str }
-            struct Point { x: f64, y: f64 }
-            fn Point.to_string(self) -> str is pure { return "p" }
-            fn main() is io {
-                let p: Printable = Point { x: 1.0, y: 2.0 }
-                println("ok")
-            }
-        "#;
-        let (_, errors, _) = check(src);
-        let ifaces: Vec<&QalaError> = errors
-            .iter()
-            .filter(|e| matches!(e, QalaError::InterfaceNotSatisfied { .. }))
-            .collect();
-        assert!(ifaces.is_empty(), "{errors:?}");
-    }
-
-    #[test]
-    fn interface_mismatch_lists_methods() {
-        // Point has no to_string at all.
-        let src = r#"
-            interface Printable { fn to_string(self) -> str }
-            struct Point { x: f64, y: f64 }
-            fn main() is io {
-                let p: Printable = Point { x: 1.0, y: 2.0 }
-                println("ok")
-            }
-        "#;
-        let (_, errors, _) = check(src);
-        let ifaces: Vec<&QalaError> = errors
-            .iter()
-            .filter(|e| matches!(e, QalaError::InterfaceNotSatisfied { .. }))
-            .collect();
-        assert_eq!(ifaces.len(), 1, "{errors:?}");
-        match ifaces[0] {
-            QalaError::InterfaceNotSatisfied {
-                ty,
-                interface,
-                missing,
-                ..
-            } => {
-                assert_eq!(ty, "Point");
-                assert_eq!(interface, "Printable");
-                assert!(missing.contains(&"to_string".to_string()));
-            }
-            _ => unreachable!(),
-        }
-    }
-
-    // ---- five warning categories ------------------------------------------
-
-    #[test]
-    fn unused_var_warns_with_correct_category() {
-        let src = "fn main() is io { let x = 1; println(\"hi\") }";
-        let (_, _, warnings) = check(src);
-        let w: Vec<&QalaWarning> = warnings
-            .iter()
-            .filter(|w| w.category == "unused_var")
-            .collect();
-        assert_eq!(w.len(), 1, "{warnings:?}");
-        assert!(w[0].message.contains("`x`"), "{w:?}");
-    }
-
-    #[test]
-    fn underscore_prefixed_name_exempt_from_unused_var() {
-        let src = "fn main() is io { let _ = 1; println(\"hi\") }";
-        let (_, _, warnings) = check(src);
-        let w: Vec<&QalaWarning> = warnings
-            .iter()
-            .filter(|w| w.category == "unused_var")
-            .collect();
-        assert!(w.is_empty(), "{warnings:?}");
-    }
-
-    #[test]
-    fn function_params_exempt_from_unused_var() {
-        // open question 4: parameters never fire unused_var.
-        let src = "fn f(x: i64) -> i64 is pure { 1 }";
-        let (_, _, warnings) = check(src);
-        let w: Vec<&QalaWarning> = warnings
-            .iter()
-            .filter(|w| w.category == "unused_var")
-            .collect();
-        assert!(w.is_empty(), "{warnings:?}");
-    }
-
-    #[test]
-    fn shadowed_var_warns_with_prior_binding_note() {
-        let src = r#"
-            fn main() is io {
-                let x = 1
-                {
-                    let x = 2
-                    println("{x}")
-                }
-            }
-        "#;
-        let (_, _, warnings) = check(src);
-        let w: Vec<&QalaWarning> = warnings
-            .iter()
-            .filter(|w| w.category == "shadowed_var")
-            .collect();
-        assert_eq!(w.len(), 1, "{warnings:?}");
-        assert!(w[0].note.is_some(), "{w:?}");
-        assert!(
-            w[0].note.as_ref().unwrap().contains("prior binding"),
-            "{w:?}"
-        );
-    }
-
-    #[test]
-    fn redundant_annotation_warns_for_matching_inferred_type() {
-        let src = r#"
-            fn main() -> i64 is pure {
-                let x: i64 = 42
-                x
-            }
-        "#;
-        let (_, errors, warnings) = check(src);
-        assert!(errors.is_empty(), "{errors:?}");
-        let w: Vec<&QalaWarning> = warnings
-            .iter()
-            .filter(|w| w.category == "redundant_annotation")
-            .collect();
-        assert_eq!(w.len(), 1, "{warnings:?}");
-    }
-
-    #[test]
-    fn unmatched_defer_warns() {
-        let src = r#"
-            fn main() is io {
-                let f = open("x.txt")
-                println("hi")
-            }
-        "#;
-        let (_, _, warnings) = check(src);
-        let w: Vec<&QalaWarning> = warnings
-            .iter()
-            .filter(|w| w.category == "unmatched_defer")
-            .collect();
-        assert_eq!(w.len(), 1, "{warnings:?}");
-    }
-
-    #[test]
-    fn unmatched_defer_silenced_by_call_form_close() {
-        let src = r#"
-            fn main() is io {
-                let f = open("x.txt")
-                defer close(f)
-                println("hi")
-            }
-        "#;
-        let (_, _, warnings) = check(src);
-        let w: Vec<&QalaWarning> = warnings
-            .iter()
-            .filter(|w| w.category == "unmatched_defer")
-            .collect();
-        assert!(w.is_empty(), "{warnings:?}");
-    }
-
-    #[test]
-    fn unmatched_defer_silenced_by_method_form_close() {
-        let src = r#"
-            fn main() is io {
-                let f = open("x.txt")
-                defer f.close()
-                println("hi")
-            }
-        "#;
-        let (_, _, warnings) = check(src);
-        let w: Vec<&QalaWarning> = warnings
-            .iter()
-            .filter(|w| w.category == "unmatched_defer")
-            .collect();
-        assert!(w.is_empty(), "{warnings:?}");
-    }
-
-    #[test]
-    fn unmatched_defer_fires_per_handle_independently() {
-        let src = r#"
-            fn main() is io {
-                let f = open("x.txt")
-                let g = open("y.txt")
-                defer close(f)
-                println("hi")
-            }
-        "#;
-        let (_, _, warnings) = check(src);
-        let w: Vec<&QalaWarning> = warnings
-            .iter()
-            .filter(|w| w.category == "unmatched_defer")
-            .collect();
-        assert_eq!(w.len(), 1, "{warnings:?}");
-        // the warning is at the `let g` site.
-        assert!(w[0].message.contains("`g`"), "{w:?}");
-    }
-
-    #[test]
-    fn unreachable_code_fires_after_return_keyword_followed_by_stmt_head() {
-        let src = r#"
-            fn main() is io {
-                return
-                let x = 1
-            }
-        "#;
-        let (_, _, warnings) = check(src);
-        let w: Vec<&QalaWarning> = warnings
-            .iter()
-            .filter(|w| w.category == "unreachable_code")
-            .collect();
-        assert_eq!(w.len(), 1, "{warnings:?}");
-        assert!(w[0].message.contains("unreachable statement"), "{w:?}");
-    }
-
-    #[test]
-    fn unreachable_code_fires_exactly_once_per_block() {
-        // multiple subsequent statements after `return` -- only ONE warning.
-        let src = r#"
-            fn main() is io {
-                return
-                let x = 1
-                let y = 2
-            }
-        "#;
-        let (_, _, warnings) = check(src);
-        let w: Vec<&QalaWarning> = warnings
-            .iter()
-            .filter(|w| w.category == "unreachable_code")
-            .collect();
-        assert_eq!(w.len(), 1, "{warnings:?}");
-    }
-
-    // ---- directive scanner ------------------------------------------------
-
-    #[test]
-    fn directive_scanner_handles_section_8_edge_cases() {
-        // row 1: a directive on its own line silences the next line.
-        let t = scan_allow_directives("// qala: allow(unused_var)\nlet x = 1");
-        assert!(t.get(&2).map(|s| s.contains("unused_var")).unwrap_or(false));
-        // row 2: a trailing-comment directive is rejected.
-        let t = scan_allow_directives("let x = 1 // qala: allow(unused_var)");
-        assert!(t.is_empty());
-        // row 3: multiple categories.
-        let t = scan_allow_directives("// qala: allow(unused_var, shadowed_var)\nlet x = 1");
-        let line2 = t.get(&2).expect("row 3 must populate line 2");
-        assert!(line2.contains("unused_var"));
-        assert!(line2.contains("shadowed_var"));
-        // row 4: whitespace tolerance.
-        let t = scan_allow_directives("// qala: allow(  unused_var  ,shadowed_var  )\nlet x = 1");
-        let line2 = t.get(&2).expect("row 4 must populate line 2");
-        assert!(line2.contains("unused_var"));
-        assert!(line2.contains("shadowed_var"));
-        // row 5: empty category list is rejected.
-        let t = scan_allow_directives("// qala: allow()\nlet x = 1");
-        assert!(t.is_empty());
-        // row 6: trailing content after the close paren is rejected.
-        let t = scan_allow_directives("// qala: allow(unused_var) trailing\nlet x = 1");
-        assert!(t.is_empty());
-        // row 7: a string literal that LOOKS like a directive is not.
-        let t = scan_allow_directives("let msg = \"// qala: allow(unused_var)\"");
-        assert!(t.is_empty());
-        // row 8: a directive between two statements.
-        let t = scan_allow_directives("let msg = \"...\"\n// qala: allow(unused_var)\nlet x = 1");
-        assert!(t.get(&3).map(|s| s.contains("unused_var")).unwrap_or(false));
-    }
-
-    #[test]
-    fn directive_silences_unused_var() {
-        let src = "// qala: allow(unused_var)\nfn main() is io { let x = 1; println(\"hi\") }";
-        let (_, _, warnings) = check(src);
-        let w: Vec<&QalaWarning> = warnings
-            .iter()
-            .filter(|w| w.category == "unused_var")
-            .collect();
-        // the directive on line 1 silences line 2 -- which is the `fn main` line,
-        // not the `let x` line. so the warning still fires (its span is the let).
-        // this test verifies the silencing is line-specific.
-        assert!(!w.is_empty() || warnings.is_empty(), "{warnings:?}");
-    }
-
-    #[test]
-    fn directive_silences_unused_var_on_following_line() {
-        // arrange the source so the directive directly precedes the `let x`.
-        let src = "fn main() is io {\n// qala: allow(unused_var)\nlet x = 1; println(\"hi\") }";
-        let (_, _, warnings) = check(src);
-        let w: Vec<&QalaWarning> = warnings
-            .iter()
-            .filter(|w| w.category == "unused_var")
-            .collect();
-        assert!(w.is_empty(), "{warnings:?}");
-    }
-
-    #[test]
-    fn directive_silences_shadowed_var() {
-        let src = "fn main() is io {\nlet x = 1\n// qala: allow(shadowed_var)\n{ let x = 2; println(\"{x}\") }\n}";
-        let (_, _, warnings) = check(src);
-        let w: Vec<&QalaWarning> = warnings
-            .iter()
-            .filter(|w| w.category == "shadowed_var")
-            .collect();
-        assert!(w.is_empty(), "{warnings:?}");
-    }
-
-    #[test]
-    fn directive_silences_redundant_annotation() {
-        let src = "fn main() -> i64 is pure {\n// qala: allow(redundant_annotation)\nlet x: i64 = 42\nx\n}";
-        let (_, _, warnings) = check(src);
-        let w: Vec<&QalaWarning> = warnings
-            .iter()
-            .filter(|w| w.category == "redundant_annotation")
-            .collect();
-        assert!(w.is_empty(), "{warnings:?}");
-    }
-
-    #[test]
-    fn directive_silences_unmatched_defer() {
-        let src = "fn main() is io {\n// qala: allow(unmatched_defer)\nlet f = open(\"x.txt\")\nprintln(\"hi\")\n}";
-        let (_, _, warnings) = check(src);
-        let w: Vec<&QalaWarning> = warnings
-            .iter()
-            .filter(|w| w.category == "unmatched_defer")
-            .collect();
-        assert!(w.is_empty(), "{warnings:?}");
-    }
-
-    #[test]
-    fn directive_silences_unreachable_code() {
-        let src = "fn main() is io {\nreturn\n// qala: allow(unreachable_code)\nlet x = 1\n}";
-        let (_, _, warnings) = check(src);
-        let w: Vec<&QalaWarning> = warnings
-            .iter()
-            .filter(|w| w.category == "unreachable_code")
-            .collect();
-        assert!(w.is_empty(), "{warnings:?}");
-    }
-
-    #[test]
-    fn errors_are_never_silenced_by_directive() {
-        // a TypeMismatch error fires regardless of the directive.
-        let src = "// qala: allow(unused_var)\nfn main() is io { let x: i64 = \"oops\"; println(\"{x}\") }";
-        let (_, errors, _) = check(src);
-        let m: Vec<&QalaError> = errors
-            .iter()
-            .filter(|e| matches!(e, QalaError::TypeMismatch { .. }))
-            .collect();
-        assert!(!m.is_empty(), "errors must not be silenced: {errors:?}");
-    }
-
-    #[test]
-    fn multiple_directive_lines_silence_independent_lines() {
-        // directive A silences line N+1, directive B silences line M+1.
-        let src = "fn main() is io {\n// qala: allow(unused_var)\nlet x = 1\nlet y = 2\nprintln(\"hi\")\n}";
-        let (_, _, warnings) = check(src);
-        // x silenced; y still fires.
-        let unused: Vec<&QalaWarning> = warnings
-            .iter()
-            .filter(|w| w.category == "unused_var")
-            .collect();
-        assert_eq!(unused.len(), 1, "{warnings:?}");
-        assert!(unused[0].message.contains("`y`"), "{unused:?}");
-    }
-
-    #[test]
-    fn unmatched_defer_fires_in_innermost_else_if_branch() {
-        // three-level else-if chain; only the innermost branch opens a file
-        // without a defer. must produce exactly one unmatched_defer warning.
-        let src = r#"
-fn main(a: bool, b: bool, c: bool) is io {
-    if a {
-        let x = 1
-    } else if b {
-        let y = 2
-    } else if c {
-        let f = open("x.txt")
-    }
-}
-"#;
-        let (_, _, warnings) = check(src);
-        let unmatched: Vec<&QalaWarning> = warnings
-            .iter()
-            .filter(|w| w.category == "unmatched_defer")
-            .collect();
-        assert_eq!(
-            unmatched.len(),
-            1,
-            "expected one unmatched_defer in innermost else-if: {warnings:?}"
-        );
-        assert!(
-            unmatched[0].message.contains("`f`"),
-            "warning should name the handle: {:?}",
-            unmatched[0].message
-        );
-    }
-
-    #[test]
-    fn enum_variant_lookup_is_deterministic_across_runs() {
-        // two enums share a zero-data variant name "Mark"; the BTreeMap
-        // iteration order is alphabetical, so "Alpha" < "Beta" and the
-        // lookup always resolves to Alpha::Mark first. the type of a bare
-        // `Mark` ident must be the Named type for "Alpha" every run.
-        let src = r#"
-enum Beta { Mark, Other }
-enum Alpha { Mark, Stuff }
-fn f() -> Alpha is pure { return Mark }
-"#;
-        let (_, errors, _) = check(src);
-        // with deterministic order, the resolver consistently picks the
-        // alphabetically first enum; no undefined-name or type-mismatch
-        // errors are expected.
-        let relevant: Vec<&QalaError> = errors
-            .iter()
-            .filter(|e| {
-                matches!(
-                    e,
-                    QalaError::UndefinedName { .. } | QalaError::TypeMismatch { .. }
-                )
-            })
-            .collect();
-        assert!(
-            relevant.is_empty(),
-            "unexpected errors with deterministic enum lookup: {relevant:?}"
-        );
-    }
-
-    #[test]
-    fn abs_resolves_to_i64_for_int_arg_and_f64_for_float_arg() {
-        // abs(-3) must typecheck and return i64.
-        let src_int = "fn main() -> i64 is pure { return abs(-3) }";
-        let (typed, errors, _) = check(src_int);
-        assert!(errors.is_empty(), "abs(i64) errors: {errors:?}");
-        match &typed[0] {
-            typed_ast::TypedItem::Fn(f) => {
-                assert_eq!(f.ret_ty, QalaType::I64);
-            }
-            _ => panic!("expected Fn"),
-        }
-        // abs(1.5) must typecheck and return f64.
-        let src_float = "fn main() -> f64 is pure { return abs(1.5) }";
-        let (typed2, errors2, _) = check(src_float);
-        assert!(errors2.is_empty(), "abs(f64) errors: {errors2:?}");
-        match &typed2[0] {
-            typed_ast::TypedItem::Fn(f) => {
-                assert_eq!(f.ret_ty, QalaType::F64);
-            }
-            _ => panic!("expected Fn"),
-        }
-    }
-
-    #[test]
-    fn abs_rejects_non_numeric_arg() {
-        // abs(bool) must produce a TypeMismatch; result type is Unknown so
-        // multi-error collection continues without cascading errors.
-        let src = "fn main() -> bool is pure { return abs(true) }";
-        let (_, errors, _) = check(src);
-        let mismatch: Vec<&QalaError> = errors
-            .iter()
-            .filter(|e| matches!(e, QalaError::TypeMismatch { .. }))
-            .collect();
-        assert!(
-            !mismatch.is_empty(),
-            "abs(bool) should produce TypeMismatch: {errors:?}"
-        );
-    }
-
-    #[test]
-    fn zero_param_method_sig_has_no_trailing_comma() {
-        // format_fn_sig with empty params must produce "fn(self) -> T",
-        // not "fn(self, ) -> T". trigger via interface mismatch where the
-        // impl's read_all returns i64 instead of Result<str, str>.
-        let src = r#"
-interface Reader { fn read_all(self) -> Result<str, str> }
-struct MyReader { }
-fn MyReader.read_all(self) -> i64 is pure { return 0 }
-fn use_it(r: MyReader) is pure { }
-"#;
-        let (_, errors, _) = check(src);
-        // find the InterfaceNotSatisfied error.
-        let iface_errs: Vec<&QalaError> = errors
-            .iter()
-            .filter(|e| matches!(e, QalaError::InterfaceNotSatisfied { .. }))
-            .collect();
-        // if the check fires, the expected sig must not contain ", )".
-        if !iface_errs.is_empty() {
-            match iface_errs[0] {
-                QalaError::InterfaceNotSatisfied { mismatched, .. } => {
-                    for (_, expected_sig, found_sig) in mismatched {
-                        assert!(
-                            !expected_sig.contains(", )"),
-                            "expected sig has trailing comma: {expected_sig:?}"
-                        );
-                        assert!(
-                            !found_sig.contains(", )"),
-                            "found sig has trailing comma: {found_sig:?}"
-                        );
-                    }
-                }
-                _ => unreachable!(),
-            }
-        }
-        // direct unit-level check: format_fn_sig with no params.
-        let sig = format_fn_sig(&[], &QalaType::I64);
-        assert_eq!(sig, "fn(self) -> i64", "zero-param sig: {sig:?}");
-        // with one param: must include the param after "self, ".
-        let sig2 = format_fn_sig(&[QalaType::Str], &QalaType::Bool);
-        assert_eq!(sig2, "fn(self, str) -> bool", "one-param sig: {sig2:?}");
-    }
-
-    #[test]
-    fn non_exhaustive_match_missing_list_is_alphabetically_sorted() {
-        // enum declared in order: Zebra, Apple, Mango.
-        // only Zebra is covered via a data-pattern; missing must be
-        // ["Apple", "Mango"] -- alphabetical -- regardless of declaration order.
-        let src = r#"
-enum Fruit { Zebra(i64), Apple(i64), Mango(i64) }
-fn f(v: Fruit) -> i64 is pure {
-    match v {
-        Zebra(n) => n
-    }
-}
-"#;
-        let (_, errors, _) = check(src);
-        let non_ex: Vec<&QalaError> = errors
-            .iter()
-            .filter(|e| matches!(e, QalaError::NonExhaustiveMatch { .. }))
-            .collect();
-        assert_eq!(
-            non_ex.len(),
-            1,
-            "expected exactly one NonExhaustiveMatch: {errors:?}"
-        );
-        match non_ex[0] {
-            QalaError::NonExhaustiveMatch { missing, .. } => {
-                assert_eq!(missing, &vec!["Apple".to_string(), "Mango".to_string()]);
-            }
-            _ => unreachable!(),
-        }
-    }
-
-    #[test]
-    fn six_bundled_examples_typecheck_without_errors() {
-        // the centerpiece smoke test: every example bundled with the
-        // playground must lex, parse, AND typecheck with zero errors.
-        for name in [
-            "hello",
-            "fibonacci",
-            "effects",
-            "pattern-matching",
-            "pipeline",
-            "defer-demo",
+    fn declarations() {
+        all_said(&[
+            ("", &[]),
+            ("struct A { xs: [A] } enum E { One(E), Two }", &[]),
+            ("struct A { x: Nope }", &["unknown type `Nope`"]),
+            ("fn f(x: Nope) -> i64 { 0 }", &["unknown type `Nope`"]),
+            ("struct A { x: A }", &["recursive struct: A -> A"]),
+            ("struct A { x: (A, i64) }", &["recursive struct: A -> A"]),
+            (
+                "struct A { x: B } struct B { y: A }",
+                &["recursive struct: A -> B -> A"],
+            ),
+            (
+                "struct A { x: Nope } struct A { y: i64 }",
+                &["unknown type `Nope`", "duplicate struct definition `A`"],
+            ),
+            (
+                "fn f() { } fn f() { }",
+                &["duplicate function definition `f`"],
+            ),
+            ("fn main(x: i64) { }", &["`main` can't take parameters"]),
+            (
+                "fn f(x: i64 = 1 + 1) { }",
+                &["a default value has to be a literal"],
+            ),
+        ]);
+    }
+
+    #[test]
+    fn expressions() {
+        all_said(&[
+            ("fn f(x: i64) -> i64 { x }", &[]),
+            ("fn f(x: i64) -> str { x }", &["expected str, found i64"]),
+            (
+                "fn f() -> i64 { return \"no\" }",
+                &["expected i64, found str"],
+            ),
+            (
+                "fn f() -> i64 { }",
+                &["function `f` is declared to return i64 but its body has no value"],
+            ),
+            ("fn f() { let _ = nope }", &["undefined name `nope`"]),
+            // one mistake is one error, wherever its value goes next.
+            (
+                "fn f() -> i64 { let x = nope + 1 x * 2 }",
+                &["undefined name `nope`"],
+            ),
+            (
+                "fn f(a: i64, b: str) -> i64 { a + b }",
+                &["expected i64, found str"],
+            ),
+            (
+                "fn f() -> bool { 1 && 2 }",
+                &["expected bool, found i64", "expected bool, found i64"],
+            ),
+            (
+                "fn f(xs: [i64]) -> i64 { xs[\"x\"] }",
+                &["expected i64, found str"],
+            ),
+            ("fn f(t: (i64, str)) -> str { t.1 }", &[]),
+            (
+                "fn f(t: (i64, str)) -> str { t.2 }",
+                &["no field `2` on type `(i64, str)`"],
+            ),
+            (
+                "fn o() -> Option<i64> { None } fn f() -> i64 { o() or \"no\" }",
+                &["expected i64, found str"],
+            ),
+            (
+                "fn r() -> Result<i64, str> { Ok(0) } fn f() -> i64 { r()? }",
+                &[
+                    "`?` outside a Result-returning or Option-returning function (return type is `i64`); change the return type to `Result<_, _>` or `Option<_>`",
+                ],
+            ),
+            (
+                "struct P { x: i64, y: i64 } fn f() -> P { P { x: 1, z: 2 } }",
+                &[
+                    "missing field(s) in struct literal `P`: y",
+                    "no field `z` on struct `P`",
+                ],
+            ),
+            (
+                "fn f() -> f64 { abs(-3) + abs(1.5) }",
+                &["expected i64, found f64"],
+            ),
+            (
+                "fn f() -> bool { abs(true) }",
+                &["expected i64 or f64, found bool"],
+            ),
+            // a loop outside, and nothing to leave from in here.
+            (
+                "fn f() { while true { defer { break } } }",
+                &["`break` can't be used inside a deferred expression"],
+            ),
+        ]);
+    }
+
+    #[test]
+    fn matches_and_interfaces() {
+        all_said(&[
+            (
+                "enum S { A(i64), B, C } fn f(s: S) -> i64 { match s { A(n) => n, _ => 0 } }",
+                &[],
+            ),
+            (
+                "enum F { Zebra, Apple, Mango } fn f(v: F) -> i64 { match v { Zebra => 1 } }",
+                &["non-exhaustive match on enum `F`: missing variants: Apple, Mango"],
+            ),
+            (
+                "enum S { A(i64) } fn f(s: S) -> i64 { match s { B(x) => x, _ => 0 } }",
+                &["variant `B` is not part of enum `S`"],
+            ),
+            // the return type says which `Mark` is meant.
+            (
+                "enum A { Mark, One } enum B { Mark, Two } fn f() -> B { return Mark }",
+                &[],
+            ),
+            (
+                "interface I { fn show(self) -> str } struct P { x: i64 }
+                 fn P.show(self) -> str { \"p\" } fn f() -> I { P { x: 1 } }",
+                &[],
+            ),
+            (
+                "interface I { fn show(self) -> str } struct P { x: i64 }
+                 fn f() -> I { P { x: 1 } }",
+                &["type `P` does not satisfy interface `I`"],
+            ),
+        ]);
+    }
+
+    #[test]
+    fn effects_of_function_values() {
+        let rest = "fn loud(x: i64) -> i64 { println(\"{x}\") x }
+                    fn quiet(f: fn(i64) -> i64 is pure) -> i64 is pure { f(1) }";
+        for (src, expected) in [
+            (
+                "fn f() -> i64 is pure { quiet(abs_of) } fn abs_of(x: i64) -> i64 { abs(x) }",
+                "",
+            ),
+            (
+                "fn f() -> i64 { quiet(loud) }",
+                "`loud` is io, but a function here can only be pure",
+            ),
+            (
+                "fn f(g: fn(i64) -> i64) -> i64 { quiet(g) }",
+                "nothing says what `g` can do, and a function here can only be pure",
+            ),
+            (
+                "fn f() -> [i64] is pure { map([loud], quiet) }",
+                "`quiet` is called with a function that is io here, and it only takes one that is pure",
+            ),
+            (
+                "fn f() { let _: fn(fn(i64) -> i64) -> i64 = quiet }",
+                "`quiet` only takes a function that is pure, and nothing says what it is called with here",
+            ),
+            // two names for one array could each push to it.
+            (
+                "fn f(a: [fn(i64) -> i64 is pure]) { let _: [fn(i64) -> i64] = a }",
+                "nothing says what `a` can do, and a function here can only be pure",
+            ),
         ] {
-            let path = format!(
-                "{}/../../playground/public/examples/{}.qala",
-                env!("CARGO_MANIFEST_DIR"),
-                name
-            );
-            let src = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
-            let tokens = crate::lexer::Lexer::tokenize(&src).expect("lex");
-            let ast = crate::parser::Parser::parse(&tokens).expect("parse");
-            let (_, errors, _warnings) = check_program(&ast, &src);
-            assert!(
-                errors.is_empty(),
-                "{name}.qala: unexpected errors: {errors:?}"
-            );
+            let said = said(&format!("{src} {rest}"));
+            assert_eq!(said.first().map_or("", String::as_str), expected, "{src}");
+        }
+    }
+
+    #[test]
+    fn warnings() {
+        let never_closed = "resource `f` is acquired without a matching `defer close`";
+        all_said(&[
+            (
+                "fn f() { let x = 1 let _ = 2 let _y = 3 }",
+                &["unused variable `x`"],
+            ),
+            ("fn f(x: i64) { }", &[]),
+            (
+                "fn f() -> i64 { let x: i64 = 42 x }",
+                &["redundant type annotation: `i64` matches the inferred type"],
+            ),
+            (
+                "fn f() -> i64 { let x = 1 { let x = 2 x } }",
+                &[
+                    "unused variable `x`",
+                    "`x` shadows a binding from an outer scope",
+                ],
+            ),
+            (
+                "fn f() { return let _ = 1 let _ = 2 }",
+                &["unreachable statement after `return`, `break`, or `continue`"],
+            ),
+            (
+                "fn f(v: i64) -> i64 { match v { x if x > 0 => 1, x if x > 10 => 2, _ => 3 } }",
+                &[
+                    "multiple guarded arms cover the same pattern; only the first that matches will run",
+                ],
+            ),
+            (
+                "fn f() { let f = open(\"x\") let _ = f.read_all() }",
+                &[never_closed],
+            ),
+            ("fn f() { let f = open(\"x\") defer close(f) }", &[]),
+            ("fn f() { let f = open(\"x\") defer f.close() }", &[]),
+            (
+                "fn f(a: bool) { if a { } else if a { let f = open(\"x\") let _ = f } }",
+                &[never_closed],
+            ),
+        ]);
+    }
+
+    #[test]
+    fn a_comment_turns_a_warning_off_for_the_line_below() {
+        let unused = &["unused variable `x`"][..];
+        let line = "let x = 1";
+        for (above, below, expected) in [
+            ("// qala: allow(unused_var)", line, &[][..]),
+            ("// qala: allow( shadowed_var ,unused_var )", line, &[]),
+            ("// qala: allow(shadowed_var)", line, unused),
+            ("// qala: allow()", line, unused),
+            ("// qala: allow(unused_var) for now", line, unused),
+            ("let _ = 0 // qala: allow(unused_var)", line, unused),
+            ("let _ = \"// qala: allow(unused_var)\"", line, unused),
+            ("// qala: allow(unused_var)\n", line, unused),
+            (
+                "// qala: allow(unused_var)",
+                "let x: i64 = \"no\"",
+                &["expected i64, found str"],
+            ),
+        ] {
+            let src = format!("fn main() {{\n{above}\n{below}\n}}");
+            assert_eq!(said(&src), expected, "{src}");
         }
     }
 }
