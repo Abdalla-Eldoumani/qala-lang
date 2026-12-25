@@ -1,0 +1,45 @@
+// the places a print could be tucked away in a pure function.
+struct Box { f: fn(i64) -> i64 }
+enum Slot { Full(fn(i64) -> i64), Empty }
+interface Speaker { fn speak(self) -> str }
+struct Dog { name: str }
+fn Dog.speak(self) -> str is io { println("woof") self.name }
+fn Dog.bark(self) -> i64 is io { println("woof") 1 }
+
+fn shout(x: i64) -> i64 is io {
+    println("{x}")
+    x
+}
+fn fail() -> Result<i64, str> is io { println("no") Err("no") }
+fn pick() -> fn(i64) -> i64 is pure { shout }
+
+fn in_a_struct() -> i64 is pure {
+    let b = Box { f: shout }
+    b.f(1)
+}
+fn in_an_array() -> i64 is pure {
+    let fs = [shout]
+    fs[0](1)
+}
+fn in_an_enum() -> i64 is pure {
+    match Full(shout) {
+        Full(f) => f(1),
+        Empty => 0,
+    }
+}
+fn returned() -> i64 is pure {
+    let f = pick()
+    f(1)
+}
+fn after_a_question_mark() -> Result<i64, str> is pure { Ok(fail()?) }
+fn in_a_fallback() -> i64 is pure { Err("x") or shout(1) }
+fn in_an_arm() -> i64 is pure { match 1 { 1 => shout(1), _ => 0 } }
+fn in_a_guard() -> i64 is pure { match 1 { n if shout(n) == 1 => 1, _ => 0 } }
+fn in_a_string() -> str is pure { "{shout(1)}" }
+fn in_a_defer() is pure { defer shout(1) }
+fn in_a_method() -> i64 is pure { Dog { name: "Rex" }.bark() }
+fn through_an_interface(s: Speaker) -> str is pure { s.speak() }
+fn on_the_right_of_and() -> bool is pure { false && shout(1) == 1 }
+fn in_a_file() is pure { close(open("a.txt")) }
+
+fn main() is io { }
