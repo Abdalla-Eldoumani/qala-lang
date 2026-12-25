@@ -1,0 +1,32 @@
+// `open` always gives a handle. whether the file could be read is what
+// `read_all` says.
+fn show(path: str) is io {
+    let file = open(path)
+    defer close(file)
+    match file.read_all() {
+        Ok(text) => print(text),
+        Err(_) => println("{path} can't be read"),
+    }
+}
+
+// the inner file has the same name as the outer one, and both get closed.
+fn both(early: bool) is io {
+    let f = open("files.txt")
+    defer close(f)
+    if early {
+        let f = open("files.txt")
+        defer close(f)
+        return
+    }
+}
+
+fn main() {
+    show("files.txt")
+    show("no_such_file.txt")
+    both(true)
+    both(false)
+    let left_open = open("files.txt")
+    let closed = open("files.txt")
+    closed.close()
+    println("{closed.read_all()}")
+}
