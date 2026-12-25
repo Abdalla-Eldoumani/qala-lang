@@ -1,0 +1,7 @@
+error: division by zero
+  --> stops_at_division_by_zero.qala:4:5
+   |
+4  |       a * scale / b
+   |       ^^^^^^^^^^^^^
+   |
+
