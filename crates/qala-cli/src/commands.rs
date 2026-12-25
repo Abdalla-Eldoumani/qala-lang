@@ -5,11 +5,12 @@
 //! renders a diagnostic to stderr -- never a bare panic, never an unfinished
 //! placeholder. program output goes to stdout; diagnostics go to stderr.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use qala_compiler::diagnostics::Diagnostic;
-use qala_compiler::vm::Vm;
+use qala_compiler::vm::{StepOutcome, Vm};
 
 use crate::Target;
 use crate::diagnostics::{render_errors, render_warnings};
@@ -43,18 +44,25 @@ pub fn run(file: &Path) -> ExitCode {
     }
 
     let mut vm = Vm::new(compiled.program, src.clone());
-    match vm.run() {
-        Ok(()) => {
-            // program output: VmState.console, one entry per line, to stdout.
-            for line in vm.get_state().console {
-                println!("{line}");
+    let mut stdout = std::io::stdout().lock();
+    loop {
+        let step = vm.step();
+        // print as the program goes, so a crash or an endless loop still shows
+        // what came before it.
+        for text in vm.take_output() {
+            if stdout.write_all(text.as_bytes()).is_err() {
+                // the reader went away (`qala run x.qala | head`).
+                return ExitCode::from(1);
             }
-            ExitCode::SUCCESS
         }
-        Err(err) => {
-            // a runtime fault: render to stderr, exit non-zero.
-            eprint!("{}", Diagnostic::from(err).render(&src));
-            ExitCode::from(1)
+        match step {
+            Ok(StepOutcome::Ran) => {}
+            Ok(StepOutcome::Halted) => return ExitCode::SUCCESS,
+            Err(err) => {
+                let _ = stdout.flush();
+                eprint!("{}", Diagnostic::from(err).render(&src));
+                return ExitCode::from(1);
+            }
         }
     }
 }
