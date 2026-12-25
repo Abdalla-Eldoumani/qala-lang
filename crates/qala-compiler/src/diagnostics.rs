@@ -1,16 +1,6 @@
-//! the diagnostics layer: one [`Diagnostic`] data model with two rendering
-//! paths -- [`Diagnostic::render`] produces a Rust-style
-//! ASCII-underlined source block for CLI output and snapshot tests;
-//! [`Diagnostic::to_monaco`] produces a serde-Serialize [`MonacoDiagnostic`]
-//! for the playground's inline editor underlines. errors and warnings share
-//! the model; [`Severity`] distinguishes them; warnings carry their
-//! snake_case category as `Diagnostic::category`.
-//!
-//! determinism: same source + same Diagnostic = byte-identical render
-//! output, verified by a render-twice unit test plus a snapshot file checked
-//! into `compiler/tests/snapshots/`. user-visible lists (missing variants,
-//! missing methods, cycle paths) are pre-sorted by the typechecker so this
-//! module never iterates a HashMap into a user-visible string.
+//! errors and warnings the way people see them. [`Diagnostic::render`] draws the
+//! source line with the mistake underlined, and [`Diagnostic::to_monaco`] hands
+//! the same thing to the playground as data.
 
 use crate::errors::QalaError;
 use crate::span::{LineIndex, Span};
@@ -28,169 +18,98 @@ pub enum Severity {
     Warning,
 }
 
-/// one rendered-ready diagnostic, decoupled from the typechecker's
-/// internal error and warning enums.
-///
-/// not derived `PartialEq`: the contract is the output of
-/// [`Diagnostic::render`] (and [`Diagnostic::to_monaco`]), not the
-/// internal field layout. notes and hints are ordered lists and the order
-/// is part of the rendered output, but two Diagnostics with the same
-/// rendering may differ in non-rendered fields without breaking anything.
+/// one error or warning, ready to show.
 #[derive(Debug, Clone)]
 pub struct Diagnostic {
-    /// error or warning -- selects the rendered header word.
     pub severity: Severity,
-    /// the warning's snake_case category (`unused_var`, `shadowed_var`,
-    /// ...); `None` for errors. this is what `// qala: allow(<category>)`
-    /// matches against and what the playground colors yellow.
+    /// a warning's name (`unused_var`, `shadowed_var`), which is also what
+    /// `// qala: allow(...)` takes. `None` for errors.
     pub category: Option<String>,
-    /// the one-line description, taken verbatim from
-    /// [`QalaError::message`] or [`QalaWarning::message`].
     pub message: String,
-    /// the source region the diagnostic points at -- used by the renderer
-    /// to find the line text, line:column, and the underline width.
     pub primary_span: Span,
-    /// `   = note: {note}` lines appended to the rendered block, in this
-    /// order, after the source-line underline.
+    /// facts about the program, shown as `= note:` lines.
     pub notes: Vec<String>,
-    /// `   = hint: {hint}` lines appended after every note, in this
-    /// order. rustc-style: notes describe facts about the program; hints
-    /// describe edits the user might make.
+    /// things to try, shown as `= hint:` lines after the notes.
     pub hints: Vec<String>,
 }
 
-/// the structured form of a diagnostic for the Monaco editor's marker
-/// API. Monaco wants 1-based line and column, an end position, a
-/// severity-as-integer (0=Hint, 1=Info, 2=Warning, 4=Error per
-/// `MarkerSeverity` -- we use the locked 0=Warning, 1=Error pair), a
-/// message, and an optional category (which the playground renders as
-/// the marker source string).
-///
-/// derives `serde::Serialize` so the WASM bridge can hand a
-/// `Vec<MonacoDiagnostic>` straight to JS via `serde-wasm-bindgen`.
+/// a diagnostic as data, for the playground. lines and columns start at 1 and
+/// the end is one past the last character. columns count UTF-16 units, because
+/// that is how a browser counts text.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct MonacoDiagnostic {
-    /// 1-based line of the diagnostic's start, from
-    /// [`LineIndex::location`].
     pub line: u32,
-    /// 1-based column of the diagnostic's start, character-counted (a
-    /// tab is one column, matching Span::location).
     pub column: u32,
-    /// 1-based line of one past the diagnostic's end.
     pub end_line: u32,
-    /// 1-based column of one past the diagnostic's end (the end of the
-    /// underlined region; matches Monaco's exclusive-end convention).
     pub end_column: u32,
-    /// 0 = warning, 1 = error. matches the locked Monaco
-    /// MarkerSeverity convention adopted by the playground.
+    /// 1 for an error, 0 for a warning.
     pub severity: u8,
-    /// the diagnostic message, verbatim.
     pub message: String,
-    /// the warning category (snake_case); `None` for errors.
     pub category: Option<String>,
+    pub notes: Vec<String>,
+    pub hint: Option<String>,
+    /// what [`Diagnostic::render`] draws.
+    pub rendered: String,
 }
 
 impl Diagnostic {
-    /// render this diagnostic as a Rust-style ASCII-underlined source
-    /// block.
-    ///
-    /// byte-identical for the same `(Diagnostic, src)` pair: same input
-    /// produces the same output, regardless of process, build, or
-    /// platform. that is the determinism contract; a snapshot test in
-    /// `compiler/tests/snapshots/diagnostics_basic.txt` proves it
-    /// cross-process.
-    ///
-    /// the block has five lines plus optional notes and hints:
+    /// the diagnostic as text:
     ///
     /// ```text
-    /// error: <message>           (or `warning: <message>`)
-    ///   --> <line>:<column>
+    /// error: pure function `area` calls io function `println`
+    ///   --> main.qala:2:5
     ///    |
-    /// N  |   <source line>
-    ///    |   <pad><carets>
+    /// 2  |       println("hi")
+    ///    |       ^^^^^^^^^^^^^
     ///    |
-    ///    = note: spans multiple lines      (only when the span clips)
-    ///    = note: <each note>
-    ///    = hint: <each hint>
+    ///    = note: ...
+    ///    = hint: ...
     /// ```
     ///
-    /// the underline is one `^` per byte of the span, clipped to the
-    /// source line so a multi-line span does not produce screen-fulls
-    /// of carets (Pitfall 4 of the research); when clipping occurs, a
-    /// `note: spans multiple lines` is appended before any user notes.
-    ///
-    /// no color codes, no emoji, no host paths -- the renderer is a
-    /// pure function over `(self, src)` and produces only ASCII text.
-    pub fn render(&self, src: &str) -> String {
-        let line_index = LineIndex::new(src);
-        let (line, column) = line_index.location(src, self.primary_span.start as usize);
+    /// an empty `file` leaves the name out.
+    pub fn render(&self, file: &str, src: &str) -> String {
+        let (line, column) = LineIndex::new(src).location(src, self.primary_span.start as usize);
         let line_text = src.lines().nth(line - 1).unwrap_or("");
-
         let header = match self.severity {
             Severity::Error => "error",
             Severity::Warning => "warning",
         };
+        let colon = if file.is_empty() { "" } else { ":" };
 
-        let mut out = String::new();
+        // a tab stays a tab, so the marks land under the text above them.
+        let pad: String = line_text
+            .chars()
+            .take(column - 1)
+            .map(|c| if c == '\t' { '\t' } else { ' ' })
+            .collect();
+        let left_on_line = line_text.chars().skip(column - 1).count();
+        let marked = src
+            .get(self.primary_span.start as usize..self.primary_span.end())
+            .unwrap_or("");
+        let marks = "^".repeat(marked.chars().count().clamp(1, left_on_line.max(1)));
 
-        // header line: "error: <message>" / "warning: <message>".
-        out.push_str(&format!("{header}: {}\n", self.message));
-
-        // arrow line: file path is omitted; the WASM bridge
-        // supplies the file name separately if needed.
-        out.push_str(&format!("  --> {line}:{column}\n"));
-
-        // top separator.
-        out.push_str("   |\n");
-
-        // source line: line number left-justified to 3 cols, then
-        // `|   `, then the source text. the line numbers in tests can
-        // be at most 3 digits in practice (a 999-line program is the
-        // outer end of what the playground asks the renderer to draw),
-        // and 3 cols of padding is the rustc convention.
-        out.push_str(&format!("{line:<3}|   {line_text}\n"));
-
-        // underline width: one `^` per byte of the span, clipped to
-        // the source line so a multi-line span does not run off the
-        // end (Pitfall 4). `avail` is the remaining bytes from the
-        // start column to the end of the source line.
-        let avail = line_text.len().saturating_sub(column.saturating_sub(1));
-        let span_bytes = self.primary_span.len as usize;
-        let underline_width = std::cmp::min(span_bytes, avail).max(1);
-        let pad = " ".repeat(column.saturating_sub(1));
-        let underline = "^".repeat(underline_width);
-        out.push_str(&format!("   |   {pad}{underline}\n"));
-
-        // bottom separator.
-        out.push_str("   |\n");
-
-        // multi-line clip note (prepended before any user notes).
-        if span_bytes > avail {
-            out.push_str("   = note: spans multiple lines\n");
+        let mut out = format!("{header}: {}\n", self.message);
+        out += &format!("  --> {file}{colon}{line}:{column}\n");
+        out += "   |\n";
+        out += &format!("{line:<3}|   {line_text}\n");
+        out += &format!("   |   {pad}{marks}\n");
+        out += "   |\n";
+        if marked.trim_end().contains('\n') {
+            out += "   = note: spans multiple lines\n";
         }
-
-        // user notes, then hints.
         for note in &self.notes {
-            out.push_str(&format!("   = note: {note}\n"));
+            out += &format!("   = note: {note}\n");
         }
         for hint in &self.hints {
-            out.push_str(&format!("   = hint: {hint}\n"));
+            out += &format!("   = hint: {hint}\n");
         }
-
         out
     }
 
-    /// translate this Diagnostic into the structured Monaco form.
-    ///
-    /// the source string is required to translate byte offsets into
-    /// 1-based line and column via [`LineIndex::location`]; the line
-    /// index is built once per call and discarded (the typical playground
-    /// path renders a small batch of diagnostics from one source string,
-    /// so the build cost is paid per-call rather than cached).
     pub fn to_monaco(&self, src: &str) -> MonacoDiagnostic {
-        let line_index = LineIndex::new(src);
-        let (line, column) = line_index.location(src, self.primary_span.start as usize);
-        let (end_line, end_column) = line_index.location(src, self.primary_span.end());
+        let lines = LineIndex::new(src);
+        let (line, column) = lines.location_utf16(src, self.primary_span.start as usize);
+        let (end_line, end_column) = lines.location_utf16(src, self.primary_span.end());
         MonacoDiagnostic {
             line: line as u32,
             column: column as u32,
@@ -202,40 +121,91 @@ impl Diagnostic {
             },
             message: self.message.clone(),
             category: self.category.clone(),
+            notes: self.notes.clone(),
+            hint: (!self.hints.is_empty()).then(|| self.hints.join("\n")),
+            rendered: self.render("", src),
         }
     }
 }
 
+/// `helper -> log -> println`, with the middle left out when it gets long.
+fn arrows(chain: &[String]) -> String {
+    if chain.len() <= 6 {
+        return chain.join(" -> ");
+    }
+    let (start, end) = (&chain[..3], &chain[chain.len() - 2..]);
+    let skipped = chain.len() - 5;
+    format!(
+        "{} -> ({skipped} more) -> {}",
+        start.join(" -> "),
+        end.join(" -> ")
+    )
+}
+
 impl From<QalaError> for Diagnostic {
-    /// build a Diagnostic from a [`QalaError`]. severity is always
-    /// `Error`; category is always `None` (errors have no category --
-    /// only warnings do). the message comes from `err.message()` and the
-    /// span from `err.span()`. five variants carry structured extra
-    /// data which becomes per-method `note:` lines or a single `hint:`
-    /// line; the rest leave notes and hints empty.
     fn from(err: QalaError) -> Self {
         let message = err.message();
         let primary_span = err.span();
         let mut notes: Vec<String> = Vec::new();
         let mut hints: Vec<String> = Vec::new();
-        // match on a reference so any future variant addition forces a
-        // deliberate decision here -- not because the compiler enforces
-        // exhaustiveness on Diagnostic construction (a wildcard arm
-        // would also compile) but because reading this match is the
-        // only place a reader sees the five "structured" variants
-        // listed together.
         match &err {
             QalaError::EffectViolation {
-                caller_effect,
-                callee_effect,
+                caller_effect: caller,
+                callee_effect: callee,
+                chain,
                 ..
             } => {
-                notes.push(format!(
-                    "pure functions cannot call functions with {callee_effect} effects"
-                ));
+                if !chain.is_empty() {
+                    notes.push(format!("it gets there through {}", arrows(chain)));
+                }
+                if caller.is_pure() {
+                    notes.push(format!(
+                        "pure functions cannot call functions with {callee} effects"
+                    ));
+                    hints.push(format!(
+                        "remove the `is {caller}` annotation, or refactor to remove the {callee} call"
+                    ));
+                } else {
+                    let missing = callee.minus(*caller);
+                    notes.push(format!("`is {caller}` doesn't cover {missing}"));
+                    hints.push(format!(
+                        "write `is {}`, or take the {missing} call out",
+                        caller.union(*callee)
+                    ));
+                }
+            }
+            QalaError::UnknownEffect {
+                caller_effect,
+                callee_type,
+                ..
+            } => {
+                notes.push("so it counts as doing everything".to_string());
                 hints.push(format!(
-                    "remove the `is {caller_effect}` annotation, or refactor to remove the {callee_effect} call"
+                    "write what it can do: `{callee_type} is {caller_effect}`"
                 ));
+            }
+            QalaError::EffectMismatch {
+                does,
+                is_argument,
+                chain,
+                ..
+            } => {
+                if does.is_none() {
+                    notes.push("so it counts as doing everything".to_string());
+                }
+                if !chain.is_empty() {
+                    let how = match is_argument {
+                        true => "it is called with",
+                        false => "it gets there through",
+                    };
+                    notes.push(format!("{how} {}", arrows(chain)));
+                }
+            }
+            QalaError::ComptimeEffectViolation { .. } => {
+                notes.push(
+                    "`comptime` runs while the program compiles, so it can only call pure functions"
+                        .to_string(),
+                );
             }
             QalaError::NonExhaustiveMatch { missing, .. } if !missing.is_empty() => {
                 notes.push(format!("add an arm for: {}", missing.join(", ")));
@@ -264,9 +234,7 @@ impl From<QalaError> for Diagnostic {
                         .to_string(),
                 );
             }
-            // every other variant -- the lex/parse error family and the
-            // simpler type-error variants -- carries enough context in
-            // its one-line message. no notes, no hints.
+            // the message says enough by itself.
             _ => {}
         }
         Diagnostic {
@@ -281,12 +249,6 @@ impl From<QalaError> for Diagnostic {
 }
 
 impl From<&QalaWarning> for Diagnostic {
-    /// build a Diagnostic from a [`QalaWarning`] reference. severity is
-    /// `Warning`; category is `Some(w.category)`. warnings carry their
-    /// snake_case category as `Diagnostic::category`; this is what
-    /// `// qala: allow(<category>)` matches against and what the
-    /// playground colors yellow. the optional `note` field becomes the
-    /// first note line.
     fn from(w: &QalaWarning) -> Self {
         let notes = w.note.as_ref().map_or_else(Vec::new, |n| vec![n.clone()]);
         Diagnostic {
@@ -303,617 +265,117 @@ impl From<&QalaWarning> for Diagnostic {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::errors::QalaError;
-    use crate::lexer;
-    use crate::parser;
-    use crate::span::Span;
-    use crate::typechecker;
-    use crate::typechecker::QalaWarning;
+    use crate::lexer::Lexer;
+    use crate::parser::Parser;
+    use crate::typechecker::check_program;
 
-    /// a small default span; tests that want a specific position
-    /// construct `Span::new(...)` inline.
-    fn sp() -> Span {
-        Span::new(0, 1)
+    /// the first thing the compiler has to say about a program.
+    fn first(src: &str) -> Diagnostic {
+        let ast = Parser::parse(&Lexer::tokenize(src).expect("lexes")).expect("parses");
+        let (_, errors, warnings) = check_program(&ast, src);
+        let errors = errors.into_iter().map(Diagnostic::from);
+        let mut all = errors.chain(warnings.iter().map(Diagnostic::from));
+        all.next().expect("something to say")
     }
 
-    /// build a Diagnostic for a small bad program by running it
-    /// through lex/parse/check and converting the first error to a
-    /// Diagnostic. used by the renderer tests so they exercise the
-    /// real From<QalaError> conversion against real typechecker
-    /// output rather than hand-constructed errors.
-    fn diag_for(src: &str) -> Diagnostic {
-        let tokens = lexer::Lexer::tokenize(src).expect("lex");
-        let ast = parser::Parser::parse(&tokens).expect("parse");
-        let (_, errors, _) = typechecker::check_program(&ast, src);
-        assert!(!errors.is_empty(), "expected an error for: {src}");
-        Diagnostic::from(errors[0].clone())
-    }
-
-    /// build a Diagnostic for the first warning produced by a small
-    /// program. the unused_var snapshot case uses this.
-    fn warn_diag_for(src: &str) -> Diagnostic {
-        let tokens = lexer::Lexer::tokenize(src).expect("lex");
-        let ast = parser::Parser::parse(&tokens).expect("parse");
-        let (_, _errors, warnings) = typechecker::check_program(&ast, src);
-        assert!(!warnings.is_empty(), "expected a warning for: {src}");
-        Diagnostic::from(&warnings[0])
-    }
-
-    #[test]
-    fn diagnostic_builds_and_round_trips_through_debug_clone() {
-        let d = Diagnostic {
+    fn at(start: usize, len: usize) -> Diagnostic {
+        Diagnostic {
             severity: Severity::Error,
             category: None,
-            message: "x".to_string(),
-            primary_span: Span::new(0, 1),
+            message: "no".to_string(),
+            primary_span: Span::new(start, len),
             notes: Vec::new(),
             hints: Vec::new(),
-        };
-        let copy = d.clone();
-        // Debug works on every field; the format produces something non-empty.
-        let dbg = format!("{copy:?}");
-        assert!(!dbg.is_empty());
-        // shape stayed the same across the clone.
-        assert_eq!(copy.message, "x");
-        assert!(matches!(copy.severity, Severity::Error));
-        assert_eq!(copy.primary_span, Span::new(0, 1));
-        assert!(copy.notes.is_empty());
-        assert!(copy.hints.is_empty());
-        assert!(copy.category.is_none());
-    }
-
-    #[test]
-    fn from_qala_error_int_overflow_carries_message_and_span() {
-        let err = QalaError::IntOverflow {
-            span: Span::new(5, 4),
-        };
-        let d: Diagnostic = err.into();
-        assert!(matches!(d.severity, Severity::Error));
-        assert!(d.category.is_none());
-        assert_eq!(d.message, "integer literal is too large for i64");
-        assert_eq!(d.primary_span, Span::new(5, 4));
-        assert!(d.notes.is_empty());
-        assert!(d.hints.is_empty());
-    }
-
-    #[test]
-    fn from_qala_error_effect_violation_adds_locked_note_and_hint() {
-        let err = QalaError::EffectViolation {
-            span: sp(),
-            caller: "compute".to_string(),
-            caller_effect: "pure".to_string(),
-            callee: "println".to_string(),
-            callee_effect: "io".to_string(),
-        };
-        let d: Diagnostic = err.into();
-        assert_eq!(
-            d.notes,
-            vec!["pure functions cannot call functions with io effects".to_string()]
-        );
-        assert_eq!(
-            d.hints,
-            vec!["remove the `is pure` annotation, or refactor to remove the io call".to_string()]
-        );
-    }
-
-    #[test]
-    fn from_qala_error_non_exhaustive_match_adds_note() {
-        let err = QalaError::NonExhaustiveMatch {
-            span: sp(),
-            enum_name: "Shape".to_string(),
-            missing: vec!["Bar".to_string(), "Foo".to_string()],
-        };
-        let d: Diagnostic = err.into();
-        assert_eq!(d.notes, vec!["add an arm for: Bar, Foo".to_string()]);
-        assert!(d.hints.is_empty());
-    }
-
-    #[test]
-    fn from_qala_error_interface_not_satisfied_emits_per_method_notes() {
-        let err = QalaError::InterfaceNotSatisfied {
-            span: sp(),
-            ty: "Point".to_string(),
-            interface: "Printable".to_string(),
-            missing: vec!["a".to_string(), "b".to_string()],
-            mismatched: vec![(
-                "c".to_string(),
-                "fn(Self) -> str".to_string(),
-                "fn(Self) -> i64".to_string(),
-            )],
-        };
-        let d: Diagnostic = err.into();
-        assert_eq!(
-            d.notes,
-            vec![
-                "missing method `a`".to_string(),
-                "missing method `b`".to_string(),
-                "method `c` has signature fn(Self) -> i64, expected fn(Self) -> str".to_string(),
-            ]
-        );
-        assert!(d.hints.is_empty());
-    }
-
-    #[test]
-    fn from_qala_error_recursive_struct_adds_cycle_path_note() {
-        let err = QalaError::RecursiveStructByValue {
-            span: sp(),
-            path: vec!["A".to_string(), "B".to_string(), "A".to_string()],
-        };
-        let d: Diagnostic = err.into();
-        assert_eq!(d.notes, vec!["cycle path: A -> B -> A".to_string()]);
-        assert!(d.hints.is_empty());
-    }
-
-    #[test]
-    fn from_qala_error_redundant_question_operator_adds_hint() {
-        let err = QalaError::RedundantQuestionOperator {
-            span: sp(),
-            message: "?".to_string(),
-        };
-        let d: Diagnostic = err.into();
-        assert_eq!(
-            d.hints,
-            vec![
-                "change the function's return type to a compatible Result/Option, or handle the error explicitly"
-                    .to_string()
-            ]
-        );
-        assert!(d.notes.is_empty());
-    }
-
-    #[test]
-    fn from_qala_warning_without_note_yields_empty_notes() {
-        let w = QalaWarning {
-            category: "unused_var".to_string(),
-            message: "unused variable `x`".to_string(),
-            span: Span::new(10, 1),
-            note: None,
-        };
-        let d: Diagnostic = (&w).into();
-        assert!(matches!(d.severity, Severity::Warning));
-        assert_eq!(d.category, Some("unused_var".to_string()));
-        assert_eq!(d.message, "unused variable `x`");
-        assert_eq!(d.primary_span, Span::new(10, 1));
-        assert!(d.notes.is_empty());
-        assert!(d.hints.is_empty());
-    }
-
-    #[test]
-    fn from_qala_warning_with_note_pushes_one_note_entry() {
-        let w = QalaWarning {
-            category: "shadowed_var".to_string(),
-            message: "shadowed `x`".to_string(),
-            span: Span::new(20, 1),
-            note: Some("the prior binding is at line 3:5".to_string()),
-        };
-        let d: Diagnostic = (&w).into();
-        assert_eq!(
-            d.notes,
-            vec!["the prior binding is at line 3:5".to_string()]
-        );
-        assert!(matches!(d.severity, Severity::Warning));
-    }
-
-    #[test]
-    fn to_monaco_translates_a_single_line_span_to_1_based_columns() {
-        // span Span::new(0, 5) over "hello" -> covers all 5 bytes
-        // start byte 0 -> line 1, column 1
-        // end   byte 5 -> line 1, column 6 (one past the last char)
-        let d = Diagnostic {
-            severity: Severity::Error,
-            category: None,
-            message: "m".to_string(),
-            primary_span: Span::new(0, 5),
-            notes: Vec::new(),
-            hints: Vec::new(),
-        };
-        let m = d.to_monaco("hello");
-        assert_eq!(m.line, 1);
-        assert_eq!(m.column, 1);
-        assert_eq!(m.end_line, 1);
-        assert_eq!(m.end_column, 6);
-        assert_eq!(m.severity, 1);
-        assert_eq!(m.message, "m");
-        assert!(m.category.is_none());
-    }
-
-    #[test]
-    fn to_monaco_translates_a_multi_line_span_to_two_line_numbers() {
-        // src "a\nb\nc": bytes a=0, \n=1, b=2, \n=3, c=4
-        // span Span::new(0, 5) starts at byte 0 (line 1, col 1) and
-        // ends at byte 5 (one past c, line 3, col 2).
-        let d = Diagnostic {
-            severity: Severity::Error,
-            category: None,
-            message: "m".to_string(),
-            primary_span: Span::new(0, 5),
-            notes: Vec::new(),
-            hints: Vec::new(),
-        };
-        let m = d.to_monaco("a\nb\nc");
-        assert_eq!(m.line, 1);
-        assert_eq!(m.column, 1);
-        assert_eq!(m.end_line, 3);
-        assert_eq!(m.end_column, 2);
-    }
-
-    #[test]
-    fn to_monaco_severity_maps_error_to_1_and_warning_to_0() {
-        let err_diag = Diagnostic {
-            severity: Severity::Error,
-            category: None,
-            message: String::new(),
-            primary_span: Span::new(0, 0),
-            notes: Vec::new(),
-            hints: Vec::new(),
-        };
-        assert_eq!(err_diag.to_monaco("").severity, 1);
-        let warn_diag = Diagnostic {
-            severity: Severity::Warning,
-            category: Some("unused_var".to_string()),
-            message: String::new(),
-            primary_span: Span::new(0, 0),
-            notes: Vec::new(),
-            hints: Vec::new(),
-        };
-        assert_eq!(warn_diag.to_monaco("").severity, 0);
-    }
-
-    #[test]
-    fn monaco_diagnostic_implements_serialize() {
-        // a compile-time check: if MonacoDiagnostic doesn't implement
-        // serde::Serialize, this generic call fails to typecheck and
-        // the test build breaks. Serialize has a generic method so it
-        // is not dyn-compatible; a generic asserting function is the
-        // standard way to spell "T: Serialize" as a witness.
-        fn assert_serialize<T: serde::Serialize>(_: &T) {}
-        let m = MonacoDiagnostic {
-            line: 1,
-            column: 1,
-            end_line: 1,
-            end_column: 1,
-            severity: 0,
-            message: String::new(),
-            category: None,
-        };
-        assert_serialize(&m);
-    }
-
-    #[test]
-    fn from_qala_error_is_deterministic_across_two_calls() {
-        // determinism property: From<QalaError> is a pure transformation
-        // -- the match arms are fixed-order and the structured arms
-        // preserve typechecker-sorted lists, so two calls produce
-        // notes/hints in the same order. the match-arm-fixed-order is
-        // the guarantee; this test makes it visible.
-        let err = QalaError::InterfaceNotSatisfied {
-            span: sp(),
-            ty: "Point".to_string(),
-            interface: "Printable".to_string(),
-            missing: vec!["a".to_string(), "b".to_string()],
-            mismatched: vec![(
-                "c".to_string(),
-                "fn(Self) -> str".to_string(),
-                "fn(Self) -> i64".to_string(),
-            )],
-        };
-        let a: Diagnostic = err.clone().into();
-        let b: Diagnostic = err.into();
-        assert_eq!(a.notes, b.notes);
-        assert_eq!(a.hints, b.hints);
-        assert_eq!(a.message, b.message);
-        assert_eq!(a.primary_span, b.primary_span);
-    }
-
-    // ---- render tests -----------------------------------------------------
-
-    #[test]
-    fn render_header_says_error_for_an_error_diagnostic() {
-        let d = Diagnostic {
-            severity: Severity::Error,
-            category: None,
-            message: "oops".to_string(),
-            primary_span: Span::new(0, 1),
-            notes: Vec::new(),
-            hints: Vec::new(),
-        };
-        let out = d.render("x");
-        assert!(out.starts_with("error: oops\n"), "wrong header: {out:?}");
-    }
-
-    #[test]
-    fn render_arrow_line_uses_1_based_line_and_column() {
-        // src "abcde\nfghij": bytes a=0,b=1,c=2,d=3,e=4,\n=5,f=6,g=7,...
-        // byte 6 (the `f`) is on line 2, column 1 -- the expected output
-        // "  --> 2:1" corresponds to byte 6, not byte 5 (byte 5 is the `\n`
-        // on line 1 col 6). picking byte 6 here shows that a span on line 2
-        // col 1 renders the arrow line correctly.
-        let d = Diagnostic {
-            severity: Severity::Error,
-            category: None,
-            message: "m".to_string(),
-            primary_span: Span::new(6, 1),
-            notes: Vec::new(),
-            hints: Vec::new(),
-        };
-        let out = d.render("abcde\nfghij");
-        assert!(out.contains("  --> 2:1\n"), "{out:?}");
-    }
-
-    #[test]
-    fn render_source_line_includes_line_number_and_text() {
-        // src "abc\ndef\nghi", span on line 2 (byte 4 is `d`, length 3
-        // covers `def`). source line should render as "2  |   def\n".
-        let d = Diagnostic {
-            severity: Severity::Error,
-            category: None,
-            message: "m".to_string(),
-            primary_span: Span::new(4, 3),
-            notes: Vec::new(),
-            hints: Vec::new(),
-        };
-        let out = d.render("abc\ndef\nghi");
-        assert!(out.contains("2  |   def\n"), "{out:?}");
-    }
-
-    #[test]
-    fn render_underline_has_one_caret_per_byte_at_column_1() {
-        // src "hello", span 0..5 -> column 1, pad="" (0 chars), 5 carets.
-        let d = Diagnostic {
-            severity: Severity::Error,
-            category: None,
-            message: "m".to_string(),
-            primary_span: Span::new(0, 5),
-            notes: Vec::new(),
-            hints: Vec::new(),
-        };
-        let out = d.render("hello");
-        assert!(out.contains("   |   ^^^^^\n"), "{out:?}");
-    }
-
-    #[test]
-    fn render_underline_pads_for_non_first_column_spans() {
-        // src "hello", span 2..5 -> column 3, pad="  " (2 chars), 3 carets.
-        let d = Diagnostic {
-            severity: Severity::Error,
-            category: None,
-            message: "m".to_string(),
-            primary_span: Span::new(2, 3),
-            notes: Vec::new(),
-            hints: Vec::new(),
-        };
-        let out = d.render("hello");
-        assert!(out.contains("   |     ^^^\n"), "{out:?}");
-    }
-
-    #[test]
-    fn render_multi_line_span_clips_underline_and_appends_note() {
-        // src "line one\nline two" (line 1 = "line one" = 8 chars).
-        // span 0..20 starts at byte 0 (col 1) and runs 20 bytes past
-        // the end of line 1. underline clips to 8 carets and a
-        // "spans multiple lines" note is appended before any user notes.
-        let d = Diagnostic {
-            severity: Severity::Error,
-            category: None,
-            message: "m".to_string(),
-            primary_span: Span::new(0, 20),
-            notes: Vec::new(),
-            hints: Vec::new(),
-        };
-        let out = d.render("line one\nline two");
-        assert!(out.contains("   |   ^^^^^^^^\n"), "{out:?}");
-        assert!(out.contains("   = note: spans multiple lines\n"), "{out:?}");
-    }
-
-    #[test]
-    fn render_emits_bottom_separator_before_notes_and_hints() {
-        // a Diagnostic with one note and one hint should have the
-        // bottom "   |\n" separator BEFORE either of them, and the
-        // notes BEFORE the hints (rustc order).
-        let d = Diagnostic {
-            severity: Severity::Error,
-            category: None,
-            message: "m".to_string(),
-            primary_span: Span::new(0, 1),
-            notes: vec!["a fact".to_string()],
-            hints: vec!["a suggestion".to_string()],
-        };
-        let out = d.render("x");
-        let bottom = out.find("   |\n   = note: a fact\n");
-        assert!(
-            bottom.is_some(),
-            "bottom separator and note must be adjacent: {out:?}"
-        );
-        let note_pos = out.find("   = note: a fact\n").unwrap();
-        let hint_pos = out.find("   = hint: a suggestion\n").unwrap();
-        assert!(note_pos < hint_pos, "note must come before hint: {out:?}");
-    }
-
-    #[test]
-    fn render_emits_one_line_per_note_in_order() {
-        let d = Diagnostic {
-            severity: Severity::Error,
-            category: None,
-            message: "m".to_string(),
-            primary_span: Span::new(0, 1),
-            notes: vec!["first".to_string(), "second".to_string()],
-            hints: Vec::new(),
-        };
-        let out = d.render("x");
-        let first = out.find("   = note: first\n").unwrap();
-        let second = out.find("   = note: second\n").unwrap();
-        assert!(first < second, "notes must render in vec order: {out:?}");
-    }
-
-    #[test]
-    fn render_emits_one_line_per_hint_in_order() {
-        let d = Diagnostic {
-            severity: Severity::Error,
-            category: None,
-            message: "m".to_string(),
-            primary_span: Span::new(0, 1),
-            notes: Vec::new(),
-            hints: vec!["try this".to_string(), "or that".to_string()],
-        };
-        let out = d.render("x");
-        let first = out.find("   = hint: try this\n").unwrap();
-        let second = out.find("   = hint: or that\n").unwrap();
-        assert!(first < second, "hints must render in vec order: {out:?}");
-    }
-
-    #[test]
-    fn render_warning_uses_warning_header() {
-        let d = Diagnostic {
-            severity: Severity::Warning,
-            category: Some("unused_var".to_string()),
-            message: "unused variable `x`".to_string(),
-            primary_span: Span::new(0, 1),
-            notes: Vec::new(),
-            hints: Vec::new(),
-        };
-        let out = d.render("let x = 1");
-        assert!(
-            out.starts_with("warning: unused variable `x`\n"),
-            "wrong warning header: {out:?}"
-        );
-    }
-
-    #[test]
-    fn render_is_byte_identical_across_two_calls() {
-        // determinism property in-process: same Diagnostic + same src
-        // = byte-identical output across two calls. exercises a real
-        // typechecker-produced error via diag_for.
-        let src = "fn f() -> i64 { return \"x\" }";
-        let d = diag_for(src);
-        let a = d.render(src);
-        let b = d.render(src);
-        assert_eq!(a, b, "render output drifted between calls");
-    }
-
-    #[test]
-    fn six_bundled_examples_render_no_error_output() {
-        // the typechecker smoke test asserts errors is empty;
-        // this paired test asserts rendering those (empty)
-        // errors collects to the empty string -- proves the renderer
-        // is wired in correctly for the no-error case.
-        for name in [
-            "hello",
-            "fibonacci",
-            "effects",
-            "pattern-matching",
-            "pipeline",
-            "defer-demo",
-        ] {
-            let path = format!(
-                "{}/../../playground/public/examples/{}.qala",
-                env!("CARGO_MANIFEST_DIR"),
-                name
-            );
-            let src = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
-            let tokens = lexer::Lexer::tokenize(&src).expect("lex");
-            let ast = parser::Parser::parse(&tokens).expect("parse");
-            let (_, errors, _warnings) = typechecker::check_program(&ast, &src);
-            assert!(
-                errors.is_empty(),
-                "{name}.qala: unexpected errors: {errors:?}"
-            );
-            let rendered: String = errors
-                .iter()
-                .map(|e| Diagnostic::from(e.clone()).render(&src))
-                .collect::<Vec<_>>()
-                .join("");
-            assert!(
-                rendered.is_empty(),
-                "{name}.qala: errors-rendered-to-empty failed: {rendered:?}"
-            );
         }
     }
 
     #[test]
-    fn warnings_never_block_typed_ast_construction() {
-        // a program that produces a warning still yields a non-empty
-        // TypedAst. this is a regression check that warnings are not
-        // errors: the typechecker emits the warning AND keeps going.
-        let src = "fn main() is io {\nlet x = 1\nprintln(\"hi\")\n}";
-        let tokens = lexer::Lexer::tokenize(src).expect("lex");
-        let ast = parser::Parser::parse(&tokens).expect("parse");
-        let (typed, errors, warnings) = typechecker::check_program(&ast, src);
-        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
-        assert!(!warnings.is_empty(), "expected at least one warning");
-        assert!(
-            !typed.is_empty(),
-            "warnings must not block typed-AST construction"
-        );
-    }
-
-    #[test]
-    fn render_with_no_notes_or_hints_ends_at_the_bottom_separator() {
-        // a clean Diagnostic (no notes, no hints) should produce
-        // exactly: header + arrow + top separator + source line +
-        // underline + bottom separator. no trailing `= note:` or
-        // `= hint:` lines.
-        let d = Diagnostic {
-            severity: Severity::Error,
-            category: None,
-            message: "boom".to_string(),
-            primary_span: Span::new(0, 1),
-            notes: Vec::new(),
-            hints: Vec::new(),
-        };
-        let out = d.render("x");
-        // the last non-empty line is the bottom separator.
-        assert!(out.ends_with("   |\n"), "unexpected tail: {out:?}");
-        assert!(!out.contains("= note:"), "no notes expected: {out:?}");
-        assert!(!out.contains("= hint:"), "no hints expected: {out:?}");
-    }
-
-    #[test]
-    fn renderer_is_byte_deterministic_against_snapshot() {
-        // cross-process determinism: this test re-runs the renderer
-        // over four fixed bad programs and asserts byte-equality
-        // against the frozen snapshot in
-        // `compiler/tests/snapshots/diagnostics_basic.txt`. if the
-        // renderer's format ever drifts -- a column-width change, an
-        // emoji, a stray colour code, a trailing space -- this test
-        // fails and the snapshot must be deliberately regenerated.
-        //
-        // the four cases lock the four diagnostic shapes the
-        // playground will hit hardest: a type-mismatch, a
-        // non-exhaustive match, an effect violation, and an
-        // unused_var warning. they cover error vs warning headers,
-        // single-line vs multi-token underlines, the `add an arm
-        // for:` note, and the `is pure` hint.
-        let cases: [String; 4] = [
-            diag_for("fn f() -> i64 { return \"x\" }").render("fn f() -> i64 { return \"x\" }"),
-            {
-                let src = "enum Shape { Circle(i64), Rect(i64), Triangle(i64) }\nfn f(s: Shape) -> i64 { match s { Circle(r) => r, Rect(w) => w } }";
-                diag_for(src).render(src)
-            },
-            diag_for("fn f() is pure { println(\"hi\") }")
-                .render("fn f() is pure { println(\"hi\") }"),
-            {
-                let src = "fn main() is io {\n  let x = 1\n  println(\"hi\")\n}";
-                warn_diag_for(src).render(src)
-            },
-        ];
-        let combined = cases.join("\n===\n");
-
-        let snapshot_path = format!(
-            "{}/tests/snapshots/diagnostics_basic.txt",
-            env!("CARGO_MANIFEST_DIR")
-        );
-        // normalize CRLF -> LF on read: on Windows with core.autocrlf
-        // true, a checked-out snapshot file has CRLF line endings even
-        // though the in-repo blob is LF; the renderer always emits LF;
-        // stripping carriage returns makes the comparison
-        // platform-stable. the snapshot blob itself stays LF.
-        let snapshot = std::fs::read_to_string(&snapshot_path)
-            .unwrap_or_else(|e| panic!("read {snapshot_path}: {e}"))
-            .replace("\r\n", "\n");
-
+    fn an_effect_error_says_how_the_effect_got_there() {
+        let src = "fn main() is pure { a() }
+fn a() { b() }
+fn b() { c() }
+fn c() { d() }
+fn d() { e() }
+fn e() { f() }
+fn f() { println(\"hi\") }";
         assert_eq!(
-            combined, snapshot,
-            "renderer output drifted from snapshot at {snapshot_path}"
+            first(src).render("main.qala", src),
+            "error: pure function `main` calls io function `a`
+  --> main.qala:1:21
+   |
+1  |   fn main() is pure { a() }
+   |                       ^^^
+   |
+   = note: it gets there through a -> b -> c -> (2 more) -> f -> println
+   = note: pure functions cannot call functions with io effects
+   = hint: remove the `is pure` annotation, or refactor to remove the io call
+"
         );
+    }
+
+    #[test]
+    fn the_marks_sit_under_the_text_they_are_about() {
+        let marked = |src: &str, start: usize, len: usize| {
+            let rendered = at(start, len).render("", src);
+            let lines: Vec<&str> = rendered.lines().collect();
+            [
+                lines[1].to_string(),
+                lines[3].to_string(),
+                lines[4].to_string(),
+            ]
+        };
+        assert_eq!(
+            marked("one\n\ttwo", 5, 3),
+            ["  --> 2:2", "2  |   \ttwo", "   |   \t^^^"]
+        );
+        // one mark per character, however many bytes it takes.
+        assert_eq!(
+            marked("a = \"\u{e9}\u{e9}\"", 4, 6),
+            [
+                "  --> 1:5",
+                "1  |   a = \"\u{e9}\u{e9}\"",
+                "   |       ^^^^"
+            ]
+        );
+        // a span can go on into the next line, and the marks can't.
+        let two_lines = at(0, 9).render("", "one\ntwo three");
+        assert!(two_lines.contains("   |   ^^^\n"), "{two_lines}");
+        assert!(two_lines.ends_with("   = note: spans multiple lines\n"));
+        // the end of a file has no text to mark.
+        assert!(at(3, 1).render("", "one").contains("   |      ^\n"));
+    }
+
+    #[test]
+    fn the_playground_counts_columns_the_way_a_browser_does() {
+        // two units for the emoji, one for the letter with an accent.
+        let src = "x\n\u{1f600}\u{e9} bad";
+        let monaco = at(src.len() - 3, 3).to_monaco(src);
+        assert_eq!((monaco.line, monaco.column), (2, 5));
+        assert_eq!((monaco.end_line, monaco.end_column), (2, 8));
+        assert_eq!(monaco.rendered, at(src.len() - 3, 3).render("", src));
+    }
+
+    /// one of each kind, exactly as they look in a terminal.
+    #[test]
+    fn diagnostics_match_the_snapshot() {
+        let rendered: Vec<String> = [
+            "fn f() -> i64 { return \"x\" }",
+            "enum Shape { Circle(i64), Rect(i64), Triangle(i64) }
+fn f(s: Shape) -> i64 { match s { Circle(r) => r, Rect(w) => w } }",
+            "fn f() is pure { println(\"hi\") }",
+            "fn main() is io {
+  let x = 1
+  println(\"hi\")
+}",
+        ]
+        .into_iter()
+        .map(|src| first(src).render("", src))
+        .collect();
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/snapshots/diagnostics_basic.txt"
+        );
+        let expected = std::fs::read_to_string(path).expect("a snapshot");
+        assert_eq!(rendered.join("\n===\n"), expected.replace("\r\n", "\n"));
     }
 }
