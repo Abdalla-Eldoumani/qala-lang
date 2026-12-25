@@ -1,0 +1,14 @@
+// a pure function can use `map`, as long as what it hands over is pure too.
+fn double(x: i64) -> i64 is pure { x * 2 }
+
+fn shout(x: i64) -> i64 is io {
+    println("shout {x}")
+    x * 2
+}
+
+fn quiet(xs: [i64]) -> [i64] is pure { map(xs, double) }
+
+fn main() is io {
+    println("{quiet([1, 2, 3])}")
+    println("{map([1, 2, 3], shout)}")
+}
