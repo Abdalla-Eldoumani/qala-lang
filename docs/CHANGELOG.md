@@ -42,6 +42,10 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Changed
 
+- The playground is new. Beside each function it says what the function does and
+  why, and a red line follows an effect down to the call it comes from. You can
+  stop a program, watch it one instruction at a time, and call its functions from
+  the prompt.
 - `open` reads the file when a program runs from the command line. It used to
   hand out an empty one everywhere. In the browser it still does.
 - Error messages start with the name of the file.
