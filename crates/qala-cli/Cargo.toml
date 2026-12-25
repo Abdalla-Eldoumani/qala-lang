@@ -20,8 +20,3 @@ path = "src/main.rs"
 qala-compiler = { path = "../qala-compiler", version = "0.1.1" }
 clap = { version = "4.6", features = ["derive"] }
 reedline = "0.47"
-
-[dev-dependencies]
-assert_cmd = "2.2"
-predicates = "3.1"
-tempfile = "3.27"
