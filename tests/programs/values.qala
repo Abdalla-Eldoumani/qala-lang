@@ -1,0 +1,25 @@
+// structs, arrays, tuples and comparing them.
+struct User { name: str, age: i64 }
+struct Point { x: i64, y: i64 }
+
+fn pair() -> (i64, str) is pure { (1, "a") }
+
+fn main() {
+    // the literal lists the fields in its own order.
+    let user = User { age: 41, name: "Sara" }
+    println("{user.name} is {user.age}, and {user.age + 1} next year")
+    let here = Point { y: 2, x: 1 }
+    println("{here.x} {here.y} {here}")
+    println("{here == Point { x: 1, y: 2 }} {here == Point { x: 2, y: 1 }}")
+    println("{[1, 2] == [1, 2]} {[1, 2] == [1, 3]} {[here] != [here]}")
+    println("{"abc" < "abd"} {"b" > "abc"} {b'a' < b'b'} {b'a' == b'a'}")
+    println("{Some(3) == Some(3)} {Some(3) == None} {(1, "x") == (1, "x")}")
+    println("{pair()} {pair().0} {pair().1}")
+    let numbers = [3, 1, 2]
+    push(numbers, 9)
+    println("{numbers} {len(numbers)} {numbers[3]} {pop(numbers)} {pop([0])}")
+    println("{type_of(numbers)} {type_of(user)} {type_of(1.5)} {type_of(Some("x"))}")
+    let same = numbers
+    push(same, 4)
+    println("{numbers}")
+}
