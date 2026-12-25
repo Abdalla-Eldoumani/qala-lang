@@ -1,0 +1,7 @@
+error: integer overflow
+  --> stops_at_overflow_div.qala:2:1
+   |
+2  |   fn over(a: i64, b: i64) -> i64 is pure { a / b }
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+
