@@ -108,6 +108,22 @@ impl LineIndex {
         let col = src[line_start..byte_offset].chars().count() + 1;
         (line + 1, col)
     }
+
+    /// the text of a line, without the spaces around it.
+    pub fn line_span(&self, src: &str, line: usize) -> Option<Span> {
+        let start = *self.line_starts.get(line.checked_sub(1)?)? as usize;
+        let text = src.get(start..)?.lines().next()?;
+        let indent = text.len() - text.trim_start().len();
+        Some(Span::new(start + indent, text.trim().len()))
+    }
+
+    /// like [`location`](Self::location), with the column in UTF-16 units.
+    pub fn location_utf16(&self, src: &str, byte_offset: usize) -> (usize, usize) {
+        let (line, _) = self.location(src, byte_offset);
+        let line_start = self.line_starts[line - 1] as usize;
+        let before = &src[line_start..byte_offset.min(src.len())];
+        (line, before.encode_utf16().count() + 1)
+    }
 }
 
 #[cfg(test)]
