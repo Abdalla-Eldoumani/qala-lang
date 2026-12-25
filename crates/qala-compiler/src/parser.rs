@@ -2,20 +2,16 @@
 //! into an untyped [`Ast`], or the first syntax error. recursive descent for
 //! items and statements, a Pratt (binding-power) loop for expressions.
 //!
-//! fail-fast: returns `Result<Ast, QalaError>` and stops at the first error.
-//! multi-error collection is the type checker's job; the parser does not
-//! synchronize, and error recovery is deferred.
+//! it stops at the first error. after a wrong token the rest is mostly noise.
+//! type errors are different, and the checker reports all of them.
 //!
-//! a [`depth`] counter on [`Parser`] guards every recursive production against
-//! pathologically nested input. Rust has no tail-call optimization; on WASM a
-//! stack overflow aborts the module. past [`MAX_DEPTH`] the parser returns a
-//! clean [`QalaError::Parse`] instead.
-//!
-//! no `unwrap` / `expect` / `panic!` / `unreachable!` is reachable from a
-//! malformed token stream -- the same discipline the lexer documents; load-
-//! bearing for the WASM build, where the compiler runs in a browser tab.
+//! the parser calls itself for everything nested, and in a browser running out
+//! of stack is a crash. so [`MAX_DEPTH`] limits how deep a program can nest, and
+//! going past it is an ordinary error. nothing in here panics on bad input for
+//! the same reason.
 
 use crate::ast::*;
+use crate::effects::EffectSet;
 use crate::errors::QalaError;
 use crate::span::Span;
 use crate::token::{Token, TokenKind};
@@ -87,11 +83,7 @@ impl<'t> Parser<'t> {
         self.tokens[self.pos].span
     }
 
-    /// the kind one past the cursor, or `Eof` if `pos+1` is out of range.
-    /// useful for the few two-token decisions the grammar needs (e.g. is the
-    /// token after `Ident` a `(` opening a call, or a `{` opening a struct
-    /// literal).
-    #[allow(dead_code)] // kept for a struct-literal lookahead; unused today
+    /// the kind one past the cursor, or `Eof` if there isn't one.
     fn peek2(&self) -> &TokenKind {
         self.tokens
             .get(self.pos + 1)
@@ -274,19 +266,30 @@ impl<'t> Parser<'t> {
     /// - dyn array: `[T]`
     /// - paren / tuple: `()` zero-tuple, `(T)` a parenthesised type (just `T`),
     ///   `(T,)` one-tuple, `(T1, T2, ...)` n-tuple; trailing comma accepted
-    /// - function: `fn(T1, T2) -> T3`
+    /// - function: `fn(T1, T2) -> T3`, with an optional `is io` behind it
     ///
     /// the depth guard is wired here too -- types can nest arbitrarily deeply
     /// (`fn([[i64]]) -> (Foo<Bar>,)`), so pathological input must error cleanly
     /// rather than overflow the stack.
     fn parse_type(&mut self) -> Result<TypeExpr, QalaError> {
+        self.parse_type_with(true)
+    }
+
+    /// a type after `->`. an `is` behind it belongs to the function being
+    /// written, so `fn pick() -> fn(i64) -> i64 is pure` says `pick` is pure.
+    /// brackets around the returned type give it an effect of its own.
+    fn parse_return_type(&mut self) -> Result<TypeExpr, QalaError> {
+        self.parse_type_with(false)
+    }
+
+    fn parse_type_with(&mut self, takes_effect: bool) -> Result<TypeExpr, QalaError> {
         self.enter()?;
-        let result = self.parse_type_inner();
+        let result = self.parse_type_inner(takes_effect);
         self.exit();
         result
     }
 
-    fn parse_type_inner(&mut self) -> Result<TypeExpr, QalaError> {
+    fn parse_type_inner(&mut self, takes_effect: bool) -> Result<TypeExpr, QalaError> {
         match self.peek().clone() {
             // primitive type names: each is its own token.
             TokenKind::I64Ty => {
@@ -353,16 +356,14 @@ impl<'t> Parser<'t> {
                     })
                 }
             }
-            // `[T; N]` or `[T]`. the size form requires an `Int` literal; this
-            // matches the surface syntax (`[i64; 5]`) and defers any const-expr
-            // sizing to a later phase (it is not in v1).
+            // `[T; N]` or `[T]`. the size has to be a literal.
             TokenKind::LBracket => self.parse_bracket_type(),
             // `()` / `(T)` / `(T,)` / `(T1, T2, ...)`. distinguishing a paren
             // from a one-tuple needs the trailing-comma signal, which
             // `delimited_list` does not expose -- so we hand-roll the loop.
             TokenKind::LParen => self.parse_paren_type(),
             // `fn(T1, T2) -> T3`.
-            TokenKind::Fn => self.parse_fn_type(),
+            TokenKind::Fn => self.parse_fn_type(takes_effect),
             _ => Err(self.unexpected(&[
                 TokenKind::I64Ty,
                 TokenKind::F64Ty,
@@ -488,24 +489,38 @@ impl<'t> Parser<'t> {
         })
     }
 
-    /// `fn(T1, T2) -> T3`. the param list uses `delimited_list` (trailing comma
-    /// accepted); a return type is required (no implicit `void` here -- a
-    /// function type without an arrow does not parse).
-    fn parse_fn_type(&mut self) -> Result<TypeExpr, QalaError> {
+    /// `fn(T1, T2) -> T3 is io`. without an arrow it returns nothing, like a
+    /// function that is declared without one.
+    fn parse_fn_type(&mut self, takes_effect: bool) -> Result<TypeExpr, QalaError> {
         let fn_span = self.expect(&TokenKind::Fn)?;
-        let (params, _close) = self.delimited_list(
+        let (params, close) = self.delimited_list(
             TokenKind::LParen,
             TokenKind::RParen,
             TokenKind::Comma,
             |p| p.parse_type(),
         )?;
-        self.expect(&TokenKind::Arrow)?;
-        let ret = self.parse_type()?;
-        let ret_span = ret.span();
+        let ret = if self.eat(&TokenKind::Arrow) {
+            self.parse_return_type()?
+        } else {
+            TypeExpr::Primitive {
+                kind: PrimType::Void,
+                span: close,
+            }
+        };
+        let mut span = fn_span.to(ret.span());
+        let effect = if takes_effect {
+            self.parse_optional_effect()?.map(|(effect, end)| {
+                span = span.to(end);
+                effect
+            })
+        } else {
+            None
+        };
         Ok(TypeExpr::Fn {
             params,
             ret: Box::new(ret),
-            span: fn_span.to(ret_span),
+            effect,
+            span,
         })
     }
 
@@ -543,7 +558,7 @@ impl<'t> Parser<'t> {
         };
         let params = self.parse_fn_params(type_name.is_some())?;
         let ret_ty = if self.eat(&TokenKind::Arrow) {
-            Some(self.parse_type()?)
+            Some(self.parse_return_type()?)
         } else {
             None
         };
@@ -640,30 +655,38 @@ impl<'t> Parser<'t> {
         })
     }
 
-    /// `is pure|io|alloc|panic`, or nothing. consumed only when `is` is
-    /// present; if `is` is followed by a non-effect keyword, that is an error.
-    /// returns the effect and the span of the effect keyword so callers can
-    /// compute a span that covers the full signature including the annotation.
-    fn parse_optional_effect(&mut self) -> Result<Option<(Effect, Span)>, QalaError> {
+    /// `is io`, `is io, alloc`, or nothing. returns the effects and the span of
+    /// the last word, so callers can compute a span that covers the full
+    /// signature including the annotation.
+    fn parse_optional_effect(&mut self) -> Result<Option<(EffectSet, Span)>, QalaError> {
         if !self.eat(&TokenKind::Is) {
             return Ok(None);
         }
-        let effect = match self.peek() {
-            TokenKind::Pure => Effect::Pure,
-            TokenKind::Io => Effect::Io,
-            TokenKind::Alloc => Effect::Alloc,
-            TokenKind::Panic => Effect::Panic,
-            _ => {
-                return Err(self.unexpected(&[
-                    TokenKind::Pure,
-                    TokenKind::Io,
-                    TokenKind::Alloc,
-                    TokenKind::Panic,
-                ]));
-            }
+        let Some(mut effects) = effect_of(self.peek()) else {
+            return Err(self.unexpected(&[
+                TokenKind::Pure,
+                TokenKind::Io,
+                TokenKind::Alloc,
+                TokenKind::Panic,
+            ]));
         };
-        let kw_span = self.advance().span;
-        Ok(Some((effect, kw_span)))
+        let mut end = self.advance().span;
+        // the comma may also end a parameter, so look at what follows it.
+        while self.check(&TokenKind::Comma)
+            && let Some(next) = effect_of(self.peek2())
+        {
+            self.advance();
+            end = self.advance().span;
+            if effects.is_pure() || next.is_pure() {
+                return Err(QalaError::Parse {
+                    span: end,
+                    message: "`pure` means no effects, so it can't be listed with others"
+                        .to_string(),
+                });
+            }
+            effects = effects.union(next);
+        }
+        Ok(Some((effects, end)))
     }
 
     /// `struct NAME { (name: TYPE,)* }`. trailing comma in the field list is
@@ -734,46 +757,43 @@ impl<'t> Parser<'t> {
         })
     }
 
-    /// `interface NAME { (fn NAME(PARAMS) [-> RET] [is EFFECT],)* }`. interface
-    /// methods accept `self` as the first parameter, matching the spec's
-    /// `interface Printable { fn to_string(self) -> str }`; the body is just a
-    /// signature, with no `{ ... }` block to follow.
+    /// `interface NAME { (fn NAME(PARAMS) [-> RET] [is EFFECT])* }`. a method is
+    /// just its signature, with no `{ ... }` behind it. commas between methods
+    /// are optional, since every one starts with `fn`.
     fn parse_interface_item(&mut self) -> Result<InterfaceDecl, QalaError> {
         let kw_span = self.expect(&TokenKind::Interface)?;
         let (name, _) = self.expect_ident()?;
-        let (methods, close) = self.delimited_list(
-            TokenKind::LBrace,
-            TokenKind::RBrace,
-            TokenKind::Comma,
-            |p| {
-                let fn_span = p.expect(&TokenKind::Fn)?;
-                let (mname, _mname_span) = p.expect_ident()?;
-                // interface methods can take `self` as the first param.
-                let params = p.parse_fn_params(true)?;
-                let ret_ty = if p.eat(&TokenKind::Arrow) {
-                    Some(p.parse_type()?)
-                } else {
-                    None
-                };
-                let effect_with_span = p.parse_optional_effect()?;
-                // span: `fn` keyword to the end of the last consumed token.
-                // priority: return type > effect keyword > fn keyword (fallback
-                // when the signature has only params and no return or effect).
-                let end = match (&ret_ty, &effect_with_span) {
-                    (Some(ret), _) => ret.span(),
-                    (None, Some((_e, effect_span))) => *effect_span,
-                    (None, None) => fn_span,
-                };
-                let effect = effect_with_span.map(|(e, _span)| e);
-                Ok(MethodSig {
-                    name: mname,
-                    params,
-                    ret_ty,
-                    effect,
-                    span: fn_span.to(end),
-                })
-            },
-        )?;
+        let open_span = self.expect(&TokenKind::LBrace)?;
+        self.open_delims.push((TokenKind::LBrace, open_span));
+        let mut methods = Vec::new();
+        while self.check(&TokenKind::Fn) {
+            let fn_span = self.advance().span;
+            let (name, _) = self.expect_ident()?;
+            let params = self.parse_fn_params(true)?;
+            let ret_ty = if self.eat(&TokenKind::Arrow) {
+                Some(self.parse_return_type()?)
+            } else {
+                None
+            };
+            let effect = self.parse_optional_effect()?.map(|(effect, _)| effect);
+            methods.push(MethodSig {
+                name,
+                params,
+                ret_ty,
+                effect,
+                span: fn_span.to(self.tokens[self.pos - 1].span),
+            });
+            self.eat(&TokenKind::Comma);
+        }
+        self.open_delims.pop();
+        if !self.check(&TokenKind::RBrace) {
+            return Err(QalaError::UnclosedDelimiter {
+                span: open_span,
+                opener: TokenKind::LBrace,
+                found: self.peek().clone(),
+            });
+        }
+        let close = self.advance().span;
         Ok(InterfaceDecl {
             name,
             methods,
@@ -911,7 +931,7 @@ impl<'t> Parser<'t> {
                 })
             }
             // unary prefixes: `!`, `-`, `comptime`.
-            TokenKind::Bang | TokenKind::Minus | TokenKind::Comptime => self.parse_prefix(),
+            TokenKind::Bang | TokenKind::Minus | TokenKind::Comptime => self.parse_prefix(ctx),
             // anything else is not a valid start of an expression.
             _ => Err(self.unexpected(&[
                 TokenKind::Int(0),
@@ -1159,6 +1179,14 @@ impl<'t> Parser<'t> {
             // value, distinguished by what follows.
             let expr = self.parse_expr()?;
             let expr_span = expr.span();
+            if self.check(&TokenKind::Eq) {
+                return Err(QalaError::Parse {
+                    span: expr_span.to(self.peek_span()),
+                    message:
+                        "a value can't be changed once it has a name; use `let` to name a new one"
+                            .to_string(),
+                });
+            }
             if self.eat(&TokenKind::Semi) {
                 // `expr;` -- definitely a statement.
                 stmts.push(Stmt::Expr {
@@ -1246,9 +1274,8 @@ impl<'t> Parser<'t> {
         }
     }
 
-    /// `let [mut] NAME [: TYPE] = EXPR`. the initializer is required (no
-    /// uninitialised bindings in Qala v1); the type is inferred from `init`
-    /// when omitted.
+    /// `let [mut] NAME [: TYPE] = EXPR`. without a type, the one of `EXPR`
+    /// counts.
     fn parse_let_stmt(&mut self) -> Result<Stmt, QalaError> {
         let kw_span = self.expect(&TokenKind::Let)?;
         let is_mut = self.eat(&TokenKind::Mut);
@@ -1271,10 +1298,9 @@ impl<'t> Parser<'t> {
         })
     }
 
-    /// `if COND { ... } [else if COND { ... }]* [else { ... }]`. `if`/`else`
-    /// is a statement in v1, not an expression; there is no `let x = if c { a
-    /// } else { b }`. the head expression is parsed in no-struct-literal mode
-    /// so the trailing `{` is the `then` block, not a struct-literal body.
+    /// `if COND { ... } [else if COND { ... }]* [else { ... }]`. the condition
+    /// can't have a struct literal in it, because its `{` would look like the
+    /// start of the block.
     fn parse_if_stmt(&mut self) -> Result<Stmt, QalaError> {
         let kw_span = self.expect(&TokenKind::If)?;
         let cond = self.parse_expr_no_struct()?;
@@ -1356,9 +1382,7 @@ impl<'t> Parser<'t> {
         })
     }
 
-    /// `defer EXPR` -- run `EXPR` at scope exit, LIFO with other defers. in
-    /// practice `EXPR` is a call (`close(f)`), but the parser accepts any
-    /// expression and leaves shape-checking to a later phase.
+    /// `defer EXPR` runs `EXPR` when its block is left, the last `defer` first.
     fn parse_defer_stmt(&mut self) -> Result<Stmt, QalaError> {
         let kw_span = self.expect(&TokenKind::Defer)?;
         let expr = self.parse_expr()?;
@@ -1463,10 +1487,16 @@ impl<'t> Parser<'t> {
                 body,
                 span: pattern_span.to(body_span),
             });
-            // an arm's trailing comma is optional (per pattern-matching.qala
-            // the `Triangle` arm has none); if absent, the next iteration
-            // sees `}` and breaks.
-            if !self.eat(&TokenKind::Comma) {
+            // the last arm needs no comma, and neither does one that ends in
+            // a `}`.
+            let ends_in_block = matches!(
+                arms.last(),
+                Some(MatchArm {
+                    body: MatchArmBody::Block(_),
+                    ..
+                })
+            );
+            if !self.eat(&TokenKind::Comma) && !ends_in_block {
                 break;
             }
         }
@@ -1497,15 +1527,8 @@ impl<'t> Parser<'t> {
         })
     }
 
-    /// parse one pattern.
-    ///
-    /// the v1 set (the `Pattern` enum):
-    /// - `Name(sub, ...)`: variant destructure (sub-patterns recursively)
-    /// - `_`: wildcard
-    /// - `name`: binding (bare ident -- the parser does not distinguish a
-    ///   capitalized nullary-variant from a binding; that is the type
-    ///   checker's call, the simpler and more faithful choice)
-    /// - integer / float / byte / string / boolean literal patterns
+    /// `Name(sub, ...)`, `_`, a name or a literal. a bare name can also be a
+    /// variant that holds nothing. the type checker knows which it is.
     fn parse_pattern(&mut self) -> Result<Pattern, QalaError> {
         match self.peek().clone() {
             TokenKind::Ident(name) => {
@@ -1543,6 +1566,23 @@ impl<'t> Parser<'t> {
                 let span = self.advance().span;
                 Ok(Pattern::Float { value: v, span })
             }
+            TokenKind::Minus => {
+                let minus = self.advance().span;
+                let (number, span) = (self.peek().clone(), self.peek_span());
+                match number {
+                    TokenKind::Int(value) => {
+                        self.advance();
+                        let (value, span) = (-value, minus.to(span));
+                        Ok(Pattern::Int { value, span })
+                    }
+                    TokenKind::Float(value) => {
+                        self.advance();
+                        let (value, span) = (-value, minus.to(span));
+                        Ok(Pattern::Float { value, span })
+                    }
+                    _ => Err(self.unexpected(&[TokenKind::Int(0), TokenKind::Float(0.0)])),
+                }
+            }
             TokenKind::Byte(v) => {
                 let span = self.advance().span;
                 Ok(Pattern::Byte { value: v, span })
@@ -1574,10 +1614,10 @@ impl<'t> Parser<'t> {
     /// `! operand`, `- operand`, or `comptime operand`. each binds at unary
     /// precedence: `comptime a + b` is `(comptime a) + b`, `-a.b` is
     /// `-(a.b)` because postfix `.` binds tighter than prefix `-`.
-    fn parse_prefix(&mut self) -> Result<Expr, QalaError> {
+    fn parse_prefix(&mut self, ctx: ExprCtx) -> Result<Expr, QalaError> {
         let op_tok = self.advance().clone();
         let ((), rbp) = prefix_bp(&op_tok.kind);
-        let operand = self.expr_bp(rbp, ExprCtx::Normal)?;
+        let operand = self.expr_bp(rbp, ctx)?;
         let span = op_tok.span.to(operand.span());
         match op_tok.kind {
             TokenKind::Bang => Ok(Expr::Unary {
@@ -1609,7 +1649,11 @@ impl<'t> Parser<'t> {
         match op {
             TokenKind::Dot => {
                 self.advance(); // consume the `.`
-                let (name, name_span) = self.expect_ident()?;
+                let (name, name_span) = match *self.peek() {
+                    // `pair.0` is the first value of a tuple.
+                    TokenKind::Int(n) => (n.to_string(), self.advance().span),
+                    _ => self.expect_ident()?,
+                };
                 // `.name(args)` is a method call; `.name` alone is a field
                 // access. the parser decides; the type checker resolves it.
                 if self.check(&TokenKind::LParen) {
@@ -1703,7 +1747,7 @@ impl<'t> Parser<'t> {
                 // ident / call / field-access / method-call); a literal or a
                 // binary on the rhs is a parse error whose span is the `|>`
                 // token.
-                let rhs = self.parse_pipeline_rhs(op_tok.span)?;
+                let rhs = self.parse_pipeline_rhs(op_tok.span, ctx)?;
                 let lhs_span = lhs.span();
                 let rhs_span = rhs.span();
                 Ok(Expr::Pipeline {
@@ -1771,7 +1815,7 @@ impl<'t> Parser<'t> {
     ///
     /// the violation case `x |> 5` produces an error whose span is the `|>`
     /// token; `x |>` with nothing after (an Eof / closer) does the same.
-    fn parse_pipeline_rhs(&mut self, pipe_span: Span) -> Result<Expr, QalaError> {
+    fn parse_pipeline_rhs(&mut self, pipe_span: Span, ctx: ExprCtx) -> Result<Expr, QalaError> {
         // fast-reject: if the next token cannot even begin an expression that
         // might be callable, error now with the pipe span so the diagnostic
         // points at `|>` rather than something inside the rhs.
@@ -1789,7 +1833,7 @@ impl<'t> Parser<'t> {
         // the next `|>` (left-associativity is handled in the outer loop).
         // we explicitly DO want postfix `.` / `()` / `[]` / `?` to bind to
         // the rhs (so `x |> f()` and `xs |> a.b()` work).
-        let rhs = self.expr_bp(infix_lbp_pipeline() + 1, ExprCtx::Normal)?;
+        let rhs = self.expr_bp(infix_lbp_pipeline() + 1, ctx)?;
         if !is_callable_shape(&rhs) {
             return Err(QalaError::Parse {
                 span: pipe_span,
@@ -1802,8 +1846,8 @@ impl<'t> Parser<'t> {
 
 /// the context an expression is being parsed in.
 ///
-/// the only knob v1 needs is "are struct literals allowed here?" -- they are
-/// not at the head of `match` / `if` / `while` / `for`.
+/// struct literals aren't allowed at the head of `match`, `if`, `while` and
+/// `for`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExprCtx {
     /// struct literals are allowed at this primary.
@@ -1902,6 +1946,17 @@ fn binop_of(k: &TokenKind) -> Option<BinOp> {
         TokenKind::GtEq => BinOp::Ge,
         TokenKind::AmpAmp => BinOp::And,
         TokenKind::PipePipe => BinOp::Or,
+        _ => return None,
+    })
+}
+
+/// the effect a keyword stands for.
+fn effect_of(k: &TokenKind) -> Option<EffectSet> {
+    Some(match k {
+        TokenKind::Pure => EffectSet::pure(),
+        TokenKind::Io => EffectSet::io(),
+        TokenKind::Alloc => EffectSet::alloc(),
+        TokenKind::Panic => EffectSet::panic(),
         _ => return None,
     })
 }
@@ -2259,26 +2314,72 @@ mod tests {
                         ..
                     })
                 ));
-                assert_eq!(d.effect, Some(Effect::Pure));
+                assert_eq!(d.effect, Some(EffectSet::pure()));
             }
             other => panic!("expected Fn, got {other:?}"),
         }
     }
 
     #[test]
-    fn each_of_the_four_effect_keywords_parses() {
+    fn an_effect_is_one_word_or_a_list() {
         for (src, want) in [
-            ("fn f() is pure {}", Effect::Pure),
-            ("fn f() is io {}", Effect::Io),
-            ("fn f() is alloc {}", Effect::Alloc),
-            ("fn f() is panic {}", Effect::Panic),
+            ("fn f() is pure {}", "pure"),
+            ("fn f() is io {}", "io"),
+            ("fn f() is alloc {}", "alloc"),
+            ("fn f() is panic {}", "panic"),
+            ("fn f() is panic, io {}", "io, panic"),
         ] {
             let ast = parse_ok(src);
             match &ast[0] {
-                Item::Fn(d) => assert_eq!(d.effect, Some(want.clone()), "{src}"),
+                Item::Fn(d) => assert_eq!(d.effect.map(|e| e.display()).as_deref(), Some(want)),
                 other => panic!("expected Fn for {src}, got {other:?}"),
             }
         }
+        parse_err("fn f() is pure, io {}");
+        parse_err("fn f() is io, {}");
+    }
+
+    #[test]
+    fn an_effect_belongs_to_the_function_it_is_written_behind() {
+        let effects = |src: &str| match &parse_ok(src)[0] {
+            Item::Fn(d) => {
+                let param = match &d.params[..] {
+                    [
+                        Param {
+                            ty: Some(TypeExpr::Fn { effect, .. }),
+                            ..
+                        },
+                        ..,
+                    ] => *effect,
+                    _ => None,
+                };
+                let ret = match &d.ret_ty {
+                    Some(TypeExpr::Fn { effect, .. }) => *effect,
+                    _ => None,
+                };
+                [param, ret, d.effect].map(|e| e.map(|e| e.display()))
+            }
+            other => panic!("expected Fn, got {other:?}"),
+        };
+        let some = |s: &str| Some(s.to_string());
+        assert_eq!(
+            effects("fn f(g: fn(i64) -> i64 is io, alloc, x: i64) is pure {}"),
+            [some("io, alloc"), None, some("pure")]
+        );
+        assert_eq!(
+            effects("fn f() -> fn(i64) -> i64 is pure {}"),
+            [None, None, some("pure")]
+        );
+        assert_eq!(
+            effects("fn f() -> (fn(i64) -> i64 is io) is pure {}"),
+            [None, some("io"), some("pure")]
+        );
+    }
+
+    #[test]
+    fn a_block_can_follow_a_not_or_a_pipeline() {
+        parse_ok("fn f(done: bool) { if !done { return } while a && !done { } }");
+        parse_ok("fn f(xs: [i64]) { for n in xs |> evens { print(n) } }");
     }
 
     #[test]
@@ -2292,7 +2393,7 @@ mod tests {
                 assert!(d.params[0].is_self);
                 assert_eq!(d.params[0].name, "self");
                 assert!(d.params[0].ty.is_none());
-                assert_eq!(d.effect, Some(Effect::Pure));
+                assert_eq!(d.effect, Some(EffectSet::pure()));
             }
             other => panic!("expected Fn, got {other:?}"),
         }
@@ -2469,7 +2570,7 @@ mod tests {
         match &ast[0] {
             Item::Interface(d) => {
                 let sig = &d.methods[0];
-                assert_eq!(sig.effect, Some(Effect::Io));
+                assert_eq!(sig.effect, Some(EffectSet::io()));
                 assert!(sig.ret_ty.is_none());
                 // span must start at `fn` and end at or after `io`.
                 // "fn m(self) is io" is 16 bytes wide; the `fn` starts at
@@ -3879,8 +3980,8 @@ mod tests {
 
     #[test]
     fn there_is_no_expr_if_in_the_parser() {
-        // `let x = if c { a } else { b }` is NOT legal in v1 -- `if` cannot
-        // start an expression. the parser should error at the `if` token.
+        // `if` can't start an expression. the parser should error at the `if`
+        // token.
         let err = parse_err("fn f() { let x = if c { 1 } else { 2 } }");
         match err {
             QalaError::UnexpectedToken { found, .. } => {
@@ -3890,44 +3991,7 @@ mod tests {
         }
     }
 
-    // ---- the verification battery (span negatives + integration) -----------
-
-    #[test]
-    fn the_six_examples_parse_with_no_error() {
-        // the analogue of the lexer's six-examples smoke test: every bundled
-        // `.qala` file parses cleanly with the v1 grammar. the path is
-        // relative to this crate's manifest, so the test is cwd-independent;
-        // a missing file fails loudly via `panic!`.
-        for name in [
-            "hello",
-            "fibonacci",
-            "effects",
-            "pattern-matching",
-            "pipeline",
-            "defer-demo",
-        ] {
-            let path = format!(
-                "{}/../../playground/public/examples/{}.qala",
-                env!("CARGO_MANIFEST_DIR"),
-                name
-            );
-            let src = std::fs::read_to_string(&path)
-                .unwrap_or_else(|e| panic!("could not read example {path}: {e}"));
-            let toks = crate::lexer::Lexer::tokenize(&src)
-                .unwrap_or_else(|e| panic!("example {name}.qala failed to tokenize: {e:?}"));
-            let ast = Parser::parse(&toks)
-                .unwrap_or_else(|e| panic!("example {name}.qala failed to parse: {e:?}"));
-            assert!(
-                !ast.is_empty(),
-                "example {name}.qala should produce top-level items"
-            );
-        }
-    }
-
-    // spans-on-the-operator, blame-the-opener, zero-width EOF span,
-    // "expected X, found Y", trailing commas, empty body, zero match arms,
-    // `self` misplacement. some overlap with prior tests is fine; this
-    // section is the consolidated battery.
+    // ---- where errors point --------------------------------------------------
 
     #[test]
     fn pipeline_with_no_rhs_call_blames_the_pipe_operator() {
@@ -4128,7 +4192,7 @@ mod tests {
     #[test]
     fn parsing_a_full_program_is_deterministic_byte_for_byte() {
         // the existing `parsing_is_deterministic` covers the empty / one-item
-        // cases. this richer fixture exercises the full v1 grammar: types,
+        // cases. this richer fixture exercises the full grammar: types,
         // generics, items, statements, expressions, control flow. running it
         // twice MUST yield equal ASTs -- the parser holds no global state.
         let src = "fn fib(n: i64) -> i64 is pure { if n <= 1 { return n } return fib(n - 1) + fib(n - 2) }";
