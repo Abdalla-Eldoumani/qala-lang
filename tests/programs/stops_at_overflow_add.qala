@@ -1,0 +1,6 @@
+fn next(n: i64) -> i64 is pure { n + 1 }
+
+fn main() {
+    println("{next(9223372036854775806)}")
+    println("{next(9223372036854775807)}")
+}
