@@ -1,0 +1,6 @@
+fn rest(a: i64, b: i64) -> i64 is pure { a % b }
+
+fn main() {
+    println("{rest(7, 4)}")
+    println("{rest(7, 0)}")
+}
