@@ -1,0 +1,7 @@
+error: integer overflow
+  --> stops_at_overflow_sub.qala:1:1
+   |
+1  |   fn less(a: i64, b: i64) -> i64 is pure { a - b }
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+
