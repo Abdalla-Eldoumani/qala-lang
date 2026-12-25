@@ -119,6 +119,11 @@ fn the_playground_examples_run() {
     for entry in std::fs::read_dir(examples).expect("the examples") {
         let path = entry.expect("a file").path();
         let output = qala(&["run"], &path);
+        // this one has the mistake that the page opens with.
+        if path.ends_with("stray-log.qala") {
+            assert!(text(&output.stderr).contains("tax -> note -> println"));
+            continue;
+        }
         assert!(output.status.success(), "{}: {output:?}", path.display());
         assert!(!output.stdout.is_empty(), "{}", path.display());
         count += 1;
