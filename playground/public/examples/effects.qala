@@ -1,16 +1,16 @@
-// Pure functions only compute. They cannot print, allocate, or crash.
+// A pure function only computes.
 fn square(x: i64) -> i64 is pure {
     return x * x
 }
 
-// IO functions can do anything, including call pure functions.
+// This one prints, so it says io. It can still call a pure one.
 fn display(label: str, value: i64) is io {
     println("{label}: {value}")
 }
 
-// Try uncommenting this -- the compiler catches the violation:
+// Take the slashes off these lines and the compiler says no.
 // fn broken(x: i64) -> i64 is pure {
-//     println("oops")  // ERROR: pure function calls io function
+//     println("oops")
 //     return x
 // }
 
