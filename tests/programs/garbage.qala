@@ -1,0 +1,9 @@
+// makes far more strings and arrays than fit in memory at once.
+fn main() {
+    let kept = ["start"]
+    for i in 0..400000 {
+        let row = ["{i}", "{i + 1}", "a longer piece of text to throw away"]
+        if i % 100000 == 0 { push(kept, row[1]) }
+    }
+    println("{kept}")
+}
