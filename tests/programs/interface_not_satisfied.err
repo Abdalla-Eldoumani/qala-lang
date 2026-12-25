@@ -1,0 +1,23 @@
+error: type `Line` does not satisfy interface `Shape`
+  --> interface_not_satisfied.qala:12:10
+   |
+12 |       show(Line { length: 3 })
+   |            ^^^^^^^^^^^^^^^^^^
+   |
+   = note: missing method `name`
+   = note: method `area` has signature fn(self) -> str, expected fn(self) -> i64
+
+error: expected Shape, found i64
+  --> interface_not_satisfied.qala:13:24
+   |
+13 |       let shape: Shape = 5
+   |                          ^
+   |
+
+warning: unused variable `shape`
+  --> interface_not_satisfied.qala:13:5
+   |
+13 |       let shape: Shape = 5
+   |       ^^^^^^^^^^^^^^^^^^^^
+   |
+
