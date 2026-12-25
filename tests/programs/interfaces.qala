@@ -1,0 +1,49 @@
+// an interface asks for methods. any type that has them fits, without saying
+// so anywhere.
+interface Shape {
+    fn area(self) -> i64
+    fn name(self) -> str
+}
+
+struct Square { side: i64 }
+fn Square.area(self) -> i64 is pure { self.side * self.side }
+fn Square.name(self) -> str is pure { "a square" }
+
+enum Round { Circle(i64), Dot }
+fn Round.area(self) -> i64 is pure {
+    match self {
+        Circle(r) => 3 * r * r,
+        Dot => 0,
+    }
+}
+fn Round.name(self) -> str is pure {
+    match self {
+        Circle(_) => "a circle",
+        Dot => "a dot",
+    }
+}
+
+fn describe(shape: Shape) -> str { "{shape.name()} of {shape.area()}" }
+
+struct Drawing { title: str, shapes: [Shape] }
+
+fn biggest(shapes: [Shape]) -> Option<Shape> {
+    let best = [0]
+    for i in 1..len(shapes) {
+        if shapes[i].area() > shapes[best[len(best) - 1]].area() { push(best, i) }
+    }
+    if len(shapes) == 0 { return None }
+    Some(shapes[best[len(best) - 1]])
+}
+
+fn main() {
+    println(describe(Square { side: 4 }))
+    let shape: Shape = Circle(2)
+    println(describe(shape))
+    let drawing = Drawing { title: "three", shapes: [Dot, Square { side: 3 }, Circle(1)] }
+    for shape in drawing.shapes { println(describe(shape)) }
+    match biggest(drawing.shapes) {
+        Some(shape) => println("the biggest is {shape.name()}"),
+        None => println("there are none"),
+    }
+}
