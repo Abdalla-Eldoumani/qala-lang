@@ -1,13 +1,12 @@
 # Qala standard library reference
 
-Qala v1 has fifteen built-in functions. They are written in Rust, not in Qala,
+Qala has fifteen built-in functions. They are written in Rust, not in Qala,
 and the VM dispatches them directly. You do not import them. They are in scope
 everywhere.
 
 Each entry below gives the function's signature, its effect, what it does, and
-a short example you can run. The signatures and effects here are copied from
-`stdlib_signatures()` in `crates/qala-compiler/src/typechecker.rs`, which is the source of
-truth. If a doc and the compiler ever disagree, the compiler is right.
+a short example you can run. The effects are in one table with the code, in
+`crates/qala-compiler/src/stdlib.rs`.
 
 ## a note on effects
 
@@ -16,23 +15,19 @@ Every function carries one of the four effects: `pure`, `io`, `alloc`, or
 calls an `io` function is a compile error. See the effects section of the
 language guide for what each effect means.
 
-Three functions need a footnote. `map`, `filter`, and `reduce` show `pure` in
-the table, but that is a floor, not a promise. They run a callback you pass
-them, and they inherit the callback's effect. Pass `map` a callback that prints,
-and the `map` call is `io`. The `pure` in the table is what the call costs when
-the callback is pure.
+Three functions need a footnote. `map`, `filter`, and `reduce` say `pure`, and
+that's what they do themselves. They also call the function you give them, so
+they do whatever it does. Pass `map` a function that prints and the `map` call is
+`io`, and a pure function can't make it.
 
 ## a note on files
 
-File I/O in Qala v1 is a mock. The VM compiles to WebAssembly and runs in a
-browser, where there is no filesystem to reach. `open` does not open a real
-file. It builds an in-memory file handle with the path you gave it and empty
-content. `close` marks that handle closed. `read_all` returns the empty content
-as `Ok("")`.
+From the command line, `open` reads the file. In a browser there's nothing to
+read, so it hands you an empty one.
 
-This is a deliberate v1 limit. It is enough to show the effect system and
-`defer close` working without a real file API. `print` and `println` are the
-same kind of mock: they write to the VM's console buffer, not to real stdout.
+`open` always gives you a handle. If the file isn't there, `read_all` returns an
+`Err` that says so, and so does reading a file you already closed. There's no way
+to write a file yet.
 
 ## the fifteen functions
 
@@ -42,7 +37,7 @@ same kind of mock: they write to the VM's console buffer, not to real stdout.
 print(str) -> void    is io
 ```
 
-Render the argument and append it to the console. No trailing newline.
+Print the string. No newline at the end.
 
 ```
 fn main() is io {
@@ -58,7 +53,7 @@ fn main() is io {
 println(str) -> void    is io
 ```
 
-Render the argument and append it to the console as its own line.
+Print the string and a newline.
 
 ```
 fn main() is io {
@@ -108,8 +103,7 @@ assert(bool) -> void    is panic
 ```
 
 Check a condition. A `false` argument is a runtime error that stops the
-program. This is the only built-in with the `panic` effect, because it is the
-only one that can fail at runtime by design.
+program. This is the only built-in with the `panic` effect.
 
 ```
 fn main() is panic {
@@ -140,18 +134,12 @@ fn main() is io {
 push([T], T) -> void    is alloc
 ```
 
-Append a value to a dynamic array. `push` grows the array on the heap, so it
+Append a value to an array. Everyone who holds the array sees it grow, so `push`
 carries the `alloc` effect. It is generic over the element type.
 
-`push` needs a dynamic `[T]`. In v1 an array literal is always a fixed-size
-`[T; N]`, and the two are separate types the compiler does not coerce between.
-A dynamic array comes from `map`, so the example builds one with `map` first.
-
 ```
-fn id(x: i64) -> i64 is pure { return x }
-
 fn build() -> [i64] is alloc {
-    let xs = map([1, 2], id)
+    let xs = [1, 2]
     push(xs, 3)
     return xs
 }
@@ -163,22 +151,14 @@ fn build() -> [i64] is alloc {
 pop([T]) -> Option<T>    is alloc
 ```
 
-Remove the last element of a dynamic array and return it as `Option<T>`. An
-empty array gives `None`. Like `push`, it touches the heap and carries `alloc`.
-
-`pop` also wants a dynamic `[T]`, so `drop_last` builds one with `map` before
-calling `last`. See the note on `push` above for why a literal does not work.
+Remove the last element of an array and return it as `Option<T>`. An empty array
+gives `None`. Like `push`, it changes the array for everyone who holds it and
+carries `alloc`.
 
 ```
-fn id(x: i64) -> i64 is pure { return x }
-
-fn last(xs: [i64]) -> Option<i64> is alloc {
-    return pop(xs)
-}
-
 fn drop_last() -> Option<i64> is alloc {
-    let xs = map([1, 2, 3], id)
-    return last(xs)
+    let xs = [1, 2, 3]
+    return pop(xs)
 }
 ```
 
@@ -205,10 +185,8 @@ fn main() is io {
 open(str) -> FileHandle    is io
 ```
 
-Open a file handle for the given path. In v1 this is a mock: it builds an
-in-memory handle with empty content (see the note on files above). It carries
-`io` because opening a file is an effect on the world, even when the file is a
-mock.
+Open a file handle for the given path. See the note on files above for
+what happens when it isn't there.
 
 ```
 fn main() is io {
@@ -302,10 +280,10 @@ fn main() is io {
 FileHandle.read_all() -> Result<str, str>    is io
 ```
 
-Read a file handle's full content. This is the only stdlib method in v1: you
-call it on a `FileHandle` value with method syntax, `f.read_all()`, not as a
-free function. It returns a `Result`, so you can use `?` to propagate a read
-error. In v1 the mock content is empty, so the call returns `Ok("")`.
+Read a file handle's full content. This is the only one that is a method: you
+call it on a `FileHandle` value with method syntax, `f.read_all()`. It returns a
+`Result`, so you can use `?` to pass a read error on. In the browser every file
+is empty and the call returns `Ok("")`.
 
 ```
 fn process(path: str) -> Result<str, str> is io {
