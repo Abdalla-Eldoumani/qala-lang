@@ -1,0 +1,39 @@
+// a `defer` runs at every way out of its block, last one first, with the names
+// it could see where it was written.
+fn early(flag: bool) {
+    let name = "outer"
+    defer println("closing {name}")
+    if flag {
+        let name = "inner"
+        defer println("closing {name}")
+        println("returning early")
+        return
+    }
+    println("going on")
+}
+
+fn risky(n: i64) -> Result<i64, str> { if n > 1 { return Err("too big") } Ok(n) }
+
+fn work(n: i64) -> Result<i64, str> {
+    println("open {n}")
+    defer println("close {n}")
+    let value = risky(n)?
+    println("work {value}")
+    Ok(value * 2)
+}
+
+fn main() {
+    early(true)
+    early(false)
+    println("{work(1)} {work(2)}")
+    for i in 0..4 {
+        defer println("end of {i}")
+        if i == 1 { continue }
+        if i == 2 { break }
+        println("in {i}")
+    }
+    let name = "a"
+    defer println("last {name}")
+    let name = "b"
+    defer println("first {name}")
+}
