@@ -1,0 +1,16 @@
+warning: `n` shadows a binding from an outer scope
+  --> calls.qala:15:5
+   |
+15 |       let n = n + 1
+   |       ^^^^^^^^^^^^^
+   |
+   = note: the prior binding is at line 14:12
+
+warning: `n` shadows a binding from an outer scope
+  --> calls.qala:16:15
+   |
+16 |       let m = { let n = n * 10 n + 1 }
+   |                 ^^^^^^^^^^^^^^
+   |
+   = note: the prior binding is at line 14:12
+
