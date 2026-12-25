@@ -1,0 +1,8 @@
+warning: `name` shadows a binding from an outer scope
+  --> defers.qala:7:9
+   |
+7  |           let name = "inner"
+   |           ^^^^^^^^^^^^^^^^^^
+   |
+   = note: the prior binding is at line 4:5
+
