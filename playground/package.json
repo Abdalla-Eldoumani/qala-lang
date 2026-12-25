@@ -3,29 +3,31 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "predev": "node scripts/copy-wasm.mjs",
     "dev": "next dev",
-    "prebuild": "node scripts/copy-wasm.mjs",
     "build": "next build",
     "start": "next start",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "next": "16.4.3",
+    "@codemirror/commands": "6.11.2",
+    "@codemirror/language": "6.13.1",
+    "@codemirror/state": "6.7.6",
+    "@codemirror/view": "6.44.5",
+    "@fontsource-variable/inconsolata": "6.0.0",
+    "@fontsource/alegreya-sans": "6.0.0",
+    "@fontsource/aref-ruqaa": "6.0.0",
+    "@lezer/highlight": "1.2.5",
+    "next": "16.5.3",
     "react": "19.2.9",
-    "react-dom": "19.2.9",
-    "@monaco-editor/react": "4.7.0"
+    "react-dom": "19.2.9"
   },
   "devDependencies": {
     "@types/node": "22.15.0",
     "@types/react": "19.2.6",
     "@types/react-dom": "19.2.3",
-    "typescript": "5.8.3",
-    "tailwindcss": "4.1.0",
-    "@tailwindcss/postcss": "4.1.0",
-    "postcss": "8.5.0",
     "eslint": "9.0.0",
-    "eslint-config-next": "16.4.3"
+    "eslint-config-next": "16.5.3",
+    "typescript": "5.8.3"
   }
 }
