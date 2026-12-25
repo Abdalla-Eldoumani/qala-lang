@@ -1,0 +1,12 @@
+// `&&` and `||` only look at the right side when they have to.
+fn yes(name: str) -> bool { print("{name} ") true }
+fn no(name: str) -> bool { print("{name} ") false }
+
+fn main() {
+    println("{yes("a") && yes("b")}")
+    println("{no("a") && yes("b")}")
+    println("{yes("a") || yes("b")}")
+    println("{no("a") || no("b")}")
+    println("{no("a") || yes("b") && !no("c")}")
+    println("{!(yes("a") && no("b")) == true}")
+}
