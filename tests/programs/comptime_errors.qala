@@ -1,0 +1,11 @@
+fn roll() -> i64 is io { println("rolling") 4 }
+fn maybe() -> i64 { roll() }
+fn list() -> [i64] is pure { [1, 2] }
+
+fn main() {
+    let a = comptime roll()
+    let b = comptime maybe()
+    let c = comptime list()
+    let n = 3
+    let d = comptime abs(n)
+}
