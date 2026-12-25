@@ -1,217 +1,225 @@
-@import "tailwindcss";
-
 :root {
-  /* codex palette: the in-code source of truth for the design system.
-     written in oklch: predictable lightness, correct chroma falloff at the
-     extremes. each value is computed from the prior hex to round-trip back
-     to the exact same srgb byte, so the rendered colors are identical.
-     this is a notation change, not a re-coloring. the neutrals carry a
-     slight tint (no pure black or white): the surfaces sit on a cool
-     blue-violet ink hue, the ink and accent on a warm hue. */
-  --bg: oklch(0.1645 0.0131 270.5);
-  --surface: oklch(0.198 0.0184 274.85);
-  --border: oklch(0.2519 0.0288 275.4);
-  --text-primary: oklch(0.9198 0.0116 84.58);
-  --text-secondary: oklch(0.6267 0.0155 303.99);
-  --accent: oklch(0.7138 0.1289 71.87);
-  --accent-soft: oklch(0.7138 0.1289 71.87 / 0.15);
-  --error: oklch(0.5813 0.1583 21.14);
-  --success: oklch(0.5881 0.0813 163.26);
-  --warning: oklch(0.7269 0.1134 85.34);
-  --type-number: oklch(0.7138 0.1289 71.87 / 0.20);
-  --type-string: oklch(0.5881 0.0813 163.26 / 0.20);
-  --type-bool: oklch(0.5631 0.1418 269.72 / 0.20);
-  /* the neutral stack tint: arrays, tuples, structs, enums, void */
-  --type-other: oklch(0.6267 0.0155 303.99 / 0.12);
+  --band: #0e4a3c;
+  --ground: #f1f6f2;
+  --sheet: #ffffff;
+  --ink: #10302a;
+  --quiet: #4c685f;
+  --rule: #c7d5cc;
+  /* The dye is I/O, wherever it turns up. Nothing else is red. */
+  --dye: #c8281b;
+  --word-dots: #ff6d55;
 
-  /* codex spacing scale, sparse by design, no --space-5 / --space-7 */
-  --space-1: 4px;
-  --space-2: 8px;
-  --space-3: 12px;
-  --space-4: 16px;
-  --space-6: 24px;
-  --space-8: 32px;
+  --hand: 'Aref Ruqaa', Georgia, serif;
+  --text: 'Alegreya Sans', 'Gill Sans', sans-serif;
+  --code: 'Inconsolata Variable', Consolas, monospace;
 
-  /* codex radii */
-  --radius-panel: 6px;
-  --radius-button: 4px;
-  --radius-tag: 2px;
+  --row: 30px;
+
+  color-scheme: light;
 }
 
-/*
-  re-expose the :root variables as tailwind tokens. `inline` matters:
-  the values reference other css variables (the :root block and the
-  next/font variables), so tailwind must inline the reference into the
-  generated utility rather than emit a fresh variable. with `inline`,
-  bg-bg resolves to var(--bg) and font-mono to var(--font-mono).
-  the --space-* and --radius-* tokens stay out of @theme on purpose:
-  components reach them through arbitrary-value utilities, which keeps
-  the off-scale-value check easy to eyeball.
-*/
-@theme inline {
-  --color-bg: var(--bg);
-  --color-surface: var(--surface);
-  --color-border: var(--border);
-  --color-text-primary: var(--text-primary);
-  --color-text-secondary: var(--text-secondary);
-  --color-accent: var(--accent);
-  --color-accent-soft: var(--accent-soft);
-  --color-error: var(--error);
-  --color-success: var(--success);
-  --color-warning: var(--warning);
-  --color-type-number: var(--type-number);
-  --color-type-string: var(--type-string);
-  --color-type-bool: var(--type-bool);
-  --color-type-other: var(--type-other);
-
-  --font-display: var(--font-display);
-  --font-body: var(--font-body);
-  --font-mono: var(--font-mono);
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
 }
 
 body {
-  background: var(--bg);
-  color: var(--text-primary);
-  font-family: var(--font-body), sans-serif;
+  margin: 0;
+  background: var(--ground);
+  color: var(--ink);
+  font: 400 19px/1.45 var(--text);
+  -webkit-text-size-adjust: 100%;
 }
 
-/*
-  the playground animation layer. pure css: the pinned package.json
-  carries no motion library. every duration and easing is verbatim from
-  the codex animation contract: motion is a translate-plus-fade, never a
-  glow or a gradient. the panel components attach these classes; the
-  keyframes themselves live here so the timings are in one place.
-*/
+h1,
+h2 {
+  margin: 0;
+  font: 400 30px/1.15 var(--hand);
+}
 
-/* stackpanel push: a value slides down into its slot from above and
-   fades in. the decelerate curve reads as "it landed". */
-@keyframes stack-push {
-  from {
-    transform: translateY(-100%);
-    opacity: 0;
+p {
+  margin: 0;
+}
+
+a {
+  color: inherit;
+  text-underline-offset: 0.2em;
+}
+
+a:hover {
+  text-decoration-thickness: 2px;
+}
+
+code {
+  font-family: var(--code);
+}
+
+:focus-visible {
+  outline: 3px solid var(--ink);
+  outline-offset: 2px;
+}
+
+::selection {
+  background: #cfe3d6;
+}
+
+.button {
+  min-height: 44px;
+  padding: 0 20px;
+  border: 1.5px solid var(--ink);
+  border-radius: 4px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.button:hover:enabled {
+  background: #dce8e0;
+}
+
+.button:disabled {
+  border-color: var(--rule);
+  color: #6c857b;
+  cursor: default;
+}
+
+.button-main {
+  padding: 0 30px;
+  border-color: var(--band);
+  background: var(--band);
+  color: #fff;
+}
+
+.button-main:hover:enabled {
+  background: #14604e;
+}
+
+.button-main:disabled {
+  background: none;
+}
+
+/* The editor. */
+.cm-editor {
+  font: 450 20px/30px var(--code);
+}
+
+.cm-editor.cm-focused {
+  outline: none;
+}
+
+.cm-editor .cm-scroller {
+  font-family: inherit;
+  line-height: var(--row);
+}
+
+.cm-editor .cm-content {
+  padding: 0;
+  caret-color: var(--ink);
+}
+
+.cm-editor .cm-line {
+  padding: 0 20px 0 0;
+}
+
+.cm-editor .cm-gutters {
+  border: 0;
+  background: var(--sheet);
+  color: #5c7a6f;
+  font-size: 16px;
+}
+
+.cm-editor .cm-lineNumbers .cm-gutterElement {
+  box-sizing: content-box;
+  min-width: 28px;
+  padding: 0 72px 0 0;
+}
+
+.cm-editor .cm-selectionBackground,
+.cm-editor.cm-focused .cm-selectionBackground {
+  background: #cfe3d6;
+}
+
+.cm-editor .cm-matchingBracket {
+  background: #dce8e0;
+}
+
+.code-keyword {
+  color: #0c6a52;
+  font-weight: 650;
+}
+
+.code-type {
+  color: #35557e;
+}
+
+.code-string {
+  color: #59681a;
+}
+
+.code-comment {
+  color: #5c7a6f;
+}
+
+.code-quiet {
+  color: #47635a;
+}
+
+.code-thread,
+.code-thread * {
+  color: var(--dye);
+  font-weight: 750;
+}
+
+.code-lie,
+.code-lie * {
+  color: var(--dye);
+  text-decoration: line-through;
+  text-decoration-thickness: 2px;
+}
+
+.code-wrong,
+.code-warning {
+  text-decoration: underline wavy var(--ink) 1.5px;
+  text-underline-offset: 5px;
+}
+
+.code-now {
+  background: #dce8e0;
+}
+
+@media (max-width: 700px) {
+  :root {
+    --row: 26px;
   }
-  to {
-    transform: translateY(0);
-    opacity: 1;
+
+  body {
+    font-size: 18px;
+  }
+
+  .cm-editor {
+    font-size: 16px;
+    font-stretch: 90%;
+  }
+
+  .cm-editor .cm-gutters {
+    font-size: 14px;
+  }
+
+  .cm-editor .cm-lineNumbers .cm-gutterElement {
+    min-width: 18px;
+    padding-right: 48px;
   }
 }
 
-.stack-entry--entering {
-  animation: stack-push 150ms cubic-bezier(0.16, 1, 0.3, 1);
-}
-
-/* stackpanel pop: a value slides down out of its slot and fades. the
-   accelerate curve reads as "dropped off". the entry is held in the dom
-   for the 150ms and removed on animationend so the keyframe can play. */
-@keyframes stack-pop {
-  from {
-    transform: translateY(0);
-    opacity: 1;
-  }
-  to {
-    transform: translateY(100%);
-    opacity: 0;
-  }
-}
-
-.stack-entry--leaving {
-  animation: stack-pop 150ms ease-in;
-}
-
-/* variablespanel flash: a changed variable row washes amber and fades
-   back. 3000ms total (300ms in, a 1700ms hold, 1000ms out), the codex
-   changed-variable timing. re-applied on a re-change. */
-@keyframes var-flash {
-  0% {
-    background-color: transparent;
-  }
-  10% {
-    background-color: var(--accent-soft);
-  }
-  67% {
-    background-color: var(--accent-soft);
-  }
-  100% {
-    background-color: transparent;
-  }
-}
-
-.var-row--flashing {
-  animation: var-flash 3000ms ease-in-out;
-}
-
-/* the run-loop running indicator: the pause button's accent outline
-   pulses while the loop is live, the "alive" signal. */
-@keyframes running-pulse {
-  0%,
-  100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.5;
-  }
-}
-
-.running-indicator {
-  animation: running-pulse 1s ease-in-out infinite;
-}
-
-/* the editor current-source-line highlight: the monaco whole-line
-   decoration class. the soft amber background eases as the highlight
-   moves from line to line. */
-.qala-current-line {
-  background-color: var(--accent-soft);
-  transition: background-color 100ms ease-out;
-}
-
-/* the stackpanel entry backgrounds, tinted by the value's runtime type.
-   the stackpanel classifier picks one of these per entry. */
-.tint-number {
-  background-color: var(--type-number);
-}
-
-.tint-string {
-  background-color: var(--type-string);
-}
-
-.tint-bool {
-  background-color: var(--type-bool);
-}
-
-.tint-other {
-  background-color: var(--type-other);
-}
-
-/*
-  the accessibility floor: under prefers-reduced-motion the slides, the
-  pulse, and the long flash hold are removed. the data still updates --
-  only the motion goes. pushes and pops settle instantly, the running
-  indicator holds steady, and the variable flash collapses to a brief
-  static tint.
-*/
 @media (prefers-reduced-motion: reduce) {
-  .stack-entry--entering,
-  .stack-entry--leaving {
-    animation: none;
-  }
-
-  .running-indicator {
-    animation: none;
-    opacity: 1;
-  }
-
-  .qala-current-line {
-    transition: none;
-  }
-
-  @keyframes var-flash {
-    0%,
-    100% {
-      background-color: var(--accent-soft);
-    }
-  }
-
-  .var-row--flashing {
-    animation: var-flash 600ms ease-out;
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-delay: 0s !important;
+    transition-duration: 0.01ms !important;
   }
 }
