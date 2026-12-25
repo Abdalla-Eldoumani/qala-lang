@@ -1,0 +1,27 @@
+// a function can go wherever a value can.
+struct Rule { name: str, check: fn(i64) -> bool }
+enum Step { Apply(fn(i64) -> i64), Stop }
+
+fn double(x: i64) -> i64 is pure { x * 2 }
+fn next(x: i64) -> i64 is pure { x + 1 }
+fn is_big(x: i64) -> bool is pure { x > 10 }
+fn pick(up: bool) -> fn(i64) -> i64 is pure { if up { return next } double }
+fn twice(f: fn(i64) -> i64, x: i64) -> i64 { f(f(x)) }
+fn quietly(f: fn(i64) -> i64 is pure, x: i64) -> i64 is pure { f(x) }
+
+fn main() {
+    let f = double
+    println("{f(4)} {twice(f, 3)} {twice(next, 3)} {quietly(double, 8)}")
+    let rule = Rule { name: "big", check: is_big }
+    println("{rule.name}: {rule.check(11)} {rule.check(3)}")
+    for f in [double, next, pick(true)] { print("{f(10)} ") }
+    println("{pick(false)(10)}")
+    match Apply(next) {
+        Apply(f) => println("{f(1)}"),
+        Stop => println("stop"),
+    }
+    let say = println
+    say("said")
+    map(["a", "b"], println)
+    println("{map([1, 2], next)} {double}")
+}
