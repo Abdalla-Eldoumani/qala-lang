@@ -1,0 +1,7 @@
+error: stack overflow: calls are 1024 deep
+  --> stops_when_calls_go_too_deep.qala:1:1
+   |
+1  |   fn forever(n: i64) -> i64 is pure { forever(n + 1) + 1 }
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+
