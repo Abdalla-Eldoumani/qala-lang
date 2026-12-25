@@ -23,9 +23,9 @@ The repository is a Cargo workspace with two crates plus the playground:
 
 ## Prerequisites
 
-- Rust 1.95.0. The toolchain is pinned by `rust-toolchain.toml`, so rustup
-  selects it for you.
-- Node.js 20 or newer, to build the playground.
+- Rust 1.95 or newer. `rust-toolchain.toml` asks for stable, so rustup selects it
+  for you.
+- Node.js 22 or newer, to build the playground.
 - `wasm-pack`, to build the compiler to WebAssembly.
 
 ## Building and testing
@@ -46,13 +46,24 @@ cargo fmt --all -- --check
 
 `cargo fmt --all` fixes formatting in place if the check reports drift.
 
+A bug in the language gets a program in `tests/programs`: `NAME.qala`, with what
+it has to print in `NAME.out` and what it has to say on stderr in `NAME.err`. The
+test runs every file in there, so there's nothing to register. If you change the
+virtual machine or the ARM64 backend, also run these two. They need
+`gcc-aarch64-linux-gnu` and `qemu-user`:
+
+```bash
+bash crates/qala-compiler/tests/arm64-roundtrip/verify.sh
+cargo run --example agree
+```
+
 ## Running the CLI
 
 ```bash
-cargo run -p qala-cli -- run examples/hello.qala     # compile and run
-cargo run -p qala-cli -- check examples/hello.qala   # type-check only
-cargo run -p qala-cli -- build examples/hello.qala   # write a compiled artifact
-cargo run -p qala-cli -- repl                        # an interactive session
+cargo run -p qala-cli -- run playground/public/examples/hello.qala     # compile and run
+cargo run -p qala-cli -- check playground/public/examples/hello.qala   # type-check only
+cargo run -p qala-cli -- build playground/public/examples/hello.qala -o hello.qbc
+cargo run -p qala-cli -- repl                                          # an interactive session
 ```
 
 `qala build` takes a `--target` flag. The default is `bytecode`; `--target
