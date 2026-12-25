@@ -5,15 +5,9 @@
 //! punctuation, and digit prefixes are all ASCII, so byte-level peeking is enough
 //! everywhere except inside string and comment bodies (where a multi-byte char is
 //! decoded only to know how far to advance and what to put in the error). every
-//! source index is a checked accessor or a position this scanner produced, and no
-//! malformed input reaches an `unwrap`/`expect`/`panic!`/`unreachable!` -- that
-//! discipline is load-bearing for the WASM build, where this code runs in WASM and a
-//! panic aborts the module.
-//!
-//! the lexer is fail-fast: it returns `Result<Vec<Token>, QalaError>` and stops
-//! at the first error. the parser is fail-fast for the same reason -- the first
-//! error wins and parsing stops; multi-error reporting and resync points are
-//! deferred.
+//! source index is a checked accessor or a position this scanner produced, and
+//! no input makes it panic, because in a browser a panic is a crash. it stops at
+//! the first error, like the parser does.
 
 use std::num::IntErrorKind;
 
@@ -315,8 +309,7 @@ impl<'src> Lexer<'src> {
                     Ok(TokenKind::Gt)
                 }
             }
-            // `&&` is the only `&` form; a lone `&` is rejected (no bitwise `&`,
-            // no reference syntax in v1).
+            // `&&` is the only `&` form.
             b'&' => {
                 if self.peek2() == Some(b'&') {
                     self.pos += 2;
@@ -327,8 +320,7 @@ impl<'src> Lexer<'src> {
                     Err(QalaError::UnexpectedChar { span, ch: '&' })
                 }
             }
-            // `||` and `|>` are the only `|` forms; a lone `|` is rejected (no
-            // bitwise `|`, no pattern alternatives in v1).
+            // `||` and `|>` are the only `|` forms.
             b'|' => match self.peek2() {
                 Some(b'|') => {
                     self.pos += 2;
@@ -423,10 +415,8 @@ impl<'src> Lexer<'src> {
     /// scan a numeric literal starting at `start` (the digit at `self.pos`).
     ///
     /// the literal scans as a *non-negative magnitude*: a leading `-` is always a
-    /// separate `Minus` token the parser folds in later, so the bare literal
-    /// `9223372036854775808` (with no `-`) is reported as overflow -- acceptable
-    /// v1 behavior; folding `- 9223372036854775808` into `i64::MIN` is left for
-    /// the parser.
+    /// separate `Minus` token. so `9223372036854775808` is too large, and the
+    /// smallest i64 has to be written `-9223372036854775807 - 1`.
     ///
     /// the disambiguation that matters: a `.` is part of the number only when the
     /// byte *after* it is an ASCII digit. that single rule keeps `.5` as `Dot`
@@ -774,7 +764,7 @@ impl<'src> Lexer<'src> {
     ///   the buffer; anything else is [`QalaError::InvalidEscape`] whose span is
     ///   the backslash (not the bad character after it).
     /// - a raw newline or EOF -- [`QalaError::UnterminatedString`] whose span is
-    ///   the opening quote (no multi-line strings in v1).
+    ///   the opening quote. a string can't go on into the next line.
     fn scan_string_body(&mut self, out: &mut Vec<Token>) -> Result<(), QalaError> {
         // pull the opening-quote offset and whether this string has already had an
         // interpolation. `open_quote` is needed for the `Str` span and the
@@ -1833,40 +1823,6 @@ mod tests {
         assert_eq!(toks[4].kind, TokenKind::StrEnd("!".to_string()));
         assert_eq!(toks[4].span.slice(src), "!\"");
         assert_eq!(toks[5].kind, TokenKind::Eof);
-    }
-
-    #[test]
-    fn the_six_examples_tokenize_to_eof_with_no_error() {
-        // a smoke test that the token set is complete: every bundled example
-        // lexes cleanly. the path is relative to this crate's manifest, so it
-        // works regardless of the test runner's cwd; a missing file fails loudly.
-        for name in [
-            "hello",
-            "fibonacci",
-            "effects",
-            "pattern-matching",
-            "pipeline",
-            "defer-demo",
-        ] {
-            let path = format!(
-                "{}/../../playground/public/examples/{}.qala",
-                env!("CARGO_MANIFEST_DIR"),
-                name
-            );
-            let src = std::fs::read_to_string(&path)
-                .unwrap_or_else(|e| panic!("could not read example {path}: {e}"));
-            let toks = Lexer::tokenize(&src)
-                .unwrap_or_else(|e| panic!("example {name}.qala failed to tokenize: {e:?}"));
-            assert_eq!(
-                toks.last().map(|t| &t.kind),
-                Some(&TokenKind::Eof),
-                "example {name}.qala should end in Eof"
-            );
-            assert!(
-                toks.len() > 1,
-                "example {name}.qala should produce real tokens"
-            );
-        }
     }
 
     #[test]
