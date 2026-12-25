@@ -1,0 +1,16 @@
+fn note(message: str) {
+    println("[note] {message}")
+}
+
+fn tax(price: i64) -> i64 {
+    note("tax on {price}")
+    return price * 5 / 100
+}
+
+fn total(price: i64) -> i64 is pure {
+    return price + tax(price)
+}
+
+fn main() is io {
+    println("total: {total(200)}")
+}
