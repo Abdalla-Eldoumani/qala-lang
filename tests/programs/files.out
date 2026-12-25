@@ -1,0 +1,4 @@
+two lines
+of text
+no_such_file.txt can't be read
+Result::Err(files.txt is already closed)
