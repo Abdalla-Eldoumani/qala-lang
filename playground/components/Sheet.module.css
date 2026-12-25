@@ -1,0 +1,126 @@
+.sheet {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 450px);
+  gap: 48px;
+}
+
+.code {
+  position: relative;
+  min-width: 0;
+  padding-block: 14px;
+  border-radius: 4px;
+  background: var(--sheet);
+}
+
+.thread {
+  position: absolute;
+  top: 14px;
+  left: 44px;
+  width: 46px;
+  height: calc(var(--lines) * var(--row));
+  overflow: visible;
+  pointer-events: none;
+}
+
+.thread path {
+  fill: none;
+  stroke: var(--dye);
+  stroke-width: 3;
+  stroke-linecap: round;
+  stroke-dasharray: 1;
+  animation: pull 1.1s 0.15s cubic-bezier(0.5, 0, 0.3, 1) backwards;
+}
+
+.thread circle {
+  fill: var(--dye);
+}
+
+@keyframes pull {
+  from {
+    stroke-dashoffset: 1;
+  }
+}
+
+.notes {
+  position: relative;
+  margin: 14px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.notes[data-old] {
+  opacity: 0.45;
+}
+
+.notes li {
+  position: absolute;
+  inset-inline: 0;
+}
+
+.notes p {
+  margin: 0;
+  line-height: 1.4;
+}
+
+.notes code {
+  font-weight: 650;
+  font-size: 0.97em;
+}
+
+.notes .said {
+  line-height: 30px;
+}
+
+.notes q {
+  font: 400 28px/30px var(--hand);
+  quotes: '«' '»';
+}
+
+.notes strong {
+  color: var(--dye);
+}
+
+.notes button {
+  margin-left: 0.5em;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+  cursor: pointer;
+}
+
+.notes button:hover {
+  text-decoration-thickness: 2px;
+}
+
+.code:focus-within {
+  outline: 1.5px solid var(--ink);
+}
+
+@media (max-width: 1000px) {
+  .sheet {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 24px;
+  }
+
+  .notes {
+    position: static;
+    margin: 0;
+  }
+
+  .notes li {
+    position: static;
+    padding: 10px 0;
+    border-top: 1px solid var(--rule);
+  }
+}
+
+@media (max-width: 700px) {
+  .thread {
+    left: 26px;
+    width: 36px;
+  }
+}
