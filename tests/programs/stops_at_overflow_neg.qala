@@ -1,0 +1,7 @@
+fn flip(n: i64) -> i64 is pure { -n }
+
+fn main() {
+    let most = 9223372036854775807
+    println("{flip(most)}")
+    println("{flip(-most - 1)}")
+}
