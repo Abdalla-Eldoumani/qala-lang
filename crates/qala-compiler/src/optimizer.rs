@@ -239,6 +239,10 @@ fn try_match(chunk: &Chunk, i: usize) -> Option<Rewrite> {
 fn apply_rewrite(chunk: &mut Chunk, at: usize, mut rewrite: Rewrite) -> bool {
     let delta = rewrite.window_bytes_in - rewrite.replacement_bytes.len();
 
+    if jump_lands_inside(chunk, at, at + rewrite.window_bytes_in) {
+        return false;
+    }
+
     // pre-validate first, BEFORE mutating anything: if any JUMP fix-up would
     // overflow i16, skip the whole rewrite. this keeps peephole correct and
     // idempotent (the alternative -- erroring mid-rewrite -- would not).
@@ -284,6 +288,29 @@ fn apply_rewrite(chunk: &mut Chunk, at: usize, mut rewrite: Rewrite) -> bool {
     true
 }
 
+/// whether some jump lands strictly inside `start..end`. in `a && !b` the
+/// short circuit jumps straight to the branch after the NOT, so merging the two
+/// would change what it runs.
+fn jump_lands_inside(chunk: &Chunk, start: usize, end: usize) -> bool {
+    let mut j = 0usize;
+    while j < chunk.code.len() {
+        let Some(op) = Opcode::from_u8(chunk.code[j]) else {
+            j += 1;
+            continue;
+        };
+        if let Some(pos) = jump_offset_pos(op, j)
+            && pos + 2 <= chunk.code.len()
+        {
+            let target = pos as isize + 2 + chunk.read_i16(pos) as isize;
+            if target > start as isize && target < end as isize {
+                return true;
+            }
+        }
+        j += 1 + op.operand_bytes() as usize;
+    }
+    false
+}
+
 /// the byte position of the i16 offset operand for a relative-jump opcode at
 /// `op_pos`, or `None` if the opcode is not a relative jump. the three
 /// `JUMP*` opcodes carry the offset immediately after the opcode byte;
@@ -323,10 +350,10 @@ fn adjusted_offset(
         // forward jump from before the cut to after it: the target shifts
         // back by `delta`, the source stays put, so the offset shrinks.
         Some(off - d)
-    } else if src >= cut_end && target < cut {
-        // backward jump from after the cut to before it: the source shifts
-        // back by `delta`, the target stays, so the (negative) offset's
-        // absolute value shrinks -- the offset value increases by `delta`.
+    } else if src >= cut_end && target <= cut {
+        // backward jump from after the cut to its start or before it: the
+        // source shifts back by `delta`, the target stays, so the offset
+        // grows by `delta`. a `while true` loop jumps to exactly the cut.
         Some(off + d)
     } else {
         // entirely on one side of the cut, or entirely within it: no change.
