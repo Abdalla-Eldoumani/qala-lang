@@ -1,12 +1,12 @@
 # Qala language specification
 
-This is the full justified feature set for Qala v1. Every feature exists because of a specific problem in existing languages.
+This is the full justified feature set for Qala. Every feature exists because of a specific problem in existing languages.
 
 ## 1. Effect annotations: `is pure`, `is io`, `is alloc`, `is panic`
 
 Every mainstream language hides side effects. You call a function and have no idea if it prints, allocates, or might crash. Haskell solved this with monads, but monads are hard to teach.
 
-Functions declare their effects. The compiler infers them if omitted. Pure functions cannot call impure ones. This catches bugs (accidentally logging inside math) and teaches students to think about what their code does to the outside world.
+Functions declare their effects, one or a list like `is io, panic`. The compiler infers them if omitted. Pure functions cannot call impure ones, and that includes a function handed to `map` or kept in a struct. A function type can say what the function does, as in `fn(i64) -> i64 is io`. Pure doesn't mean a function can't fail: dividing by zero, overflow, an index past the end and running too deep stop the program. This catches bugs (accidentally logging inside math) and teaches students to think about what their code does to the outside world.
 
 ```
 fn add(a: i64, b: i64) -> i64 is pure {
@@ -101,7 +101,7 @@ Java and C# require explicit `implements` declarations. If you don't control the
 
 ```
 interface Printable {
-    fn to_string(self) -> str
+    fn to_string(self) -> str is pure
 }
 
 struct Point { x: f64, y: f64 }
@@ -111,6 +111,8 @@ fn Point.to_string(self) -> str is pure {
 }
 // Point is Printable. No declaration needed.
 ```
+
+The compiler compares the methods where a value is used as the interface: at a call, in a `let` with a type, in a field. The method that runs is looked up by the value while the program runs.
 
 ## 8. String interpolation
 
@@ -140,7 +142,9 @@ operative effect in v1. To compute a new value, bind a new name.
 
 Qala has two codegen targets that share the same typed AST: a bytecode VM the playground runs, and a second backend that emits AArch64 assembly text in the CPSC 355 hosted-Linux dialect. The CLI picks between them with `qala build --target {bytecode,arm64}`.
 
-The ARM64 backend's integer core is shipped: `i64` and `bool` arithmetic, comparisons and boolean logic, `if`/`while`/`for` control flow, `let` bindings in stack slots, AAPCS64 functions with calls and recursion, and integer `print`/`println` output lowered to `printf`. The emitted assembly is verified end to end: it assembles with `m4` and an AArch64 toolchain and runs correctly under QEMU. Floats, string values, and aggregates are still ahead; the compiler rejects them with a clear "the ARM64 backend does not yet support X" diagnostic rather than miscompile.
+The ARM64 backend takes `i64` and `bool` arithmetic, comparisons and boolean logic, `if`/`while`/`for`, `let` bindings in stack slots, functions with calls and recursion, and `print`/`println` with integers and bools in the string, which become `printf`. Overflow and division by zero stop the program with the same message as on the VM. gcc takes the output as it is. Floats, string values, arrays, structs, enums, `match` and `defer` are refused with "the arm64 backend doesn't support X yet".
+
+`verify.sh` in `crates/qala-compiler/tests/arm64-roundtrip` runs every test program this backend can take under QEMU and compares it with the VM's output.
 
 The emitted assembly is meant to be pasted directly into the [AArch64 playground](https://aarch64-playground.com) for visual instruction-by-instruction execution.
 
@@ -152,19 +156,16 @@ During code generation, if both operands of an arithmetic, comparison, or logica
 
 ### Dead code elimination
 
-After a `return`, `break`, or `continue`, do not emit bytecode for subsequent statements in the same block. If an `if` condition is a compile-time constant, only emit the taken branch. The type checker emits a warning for unreachable code.
+Statements after a `return`, `break` or `continue` in the same block are never compiled, and the type checker warns about them.
 
 ### Peephole optimization
 
-After bytecode is emitted, scan for wasteful patterns:
-- `PUSH X, POP` -> remove both
-- `PUSH X, PUSH Y, ADD` with X, Y constants -> `PUSH (X+Y)`
-- `NOT, JUMP_IF_FALSE` -> `JUMP_IF_TRUE`
-- `PUSH true, JUMP_IF_FALSE` -> remove both
-- `PUSH false, JUMP_IF_FALSE` -> unconditional `JUMP`
-- `DUP, POP` -> remove both
+One pass over the finished bytecode takes out three patterns:
+- a constant that is pushed and popped right away goes away
+- `NOT` before `JUMP_IF_FALSE` becomes `JUMP_IF_TRUE`, and the other way round
+- a `JUMP` to the next instruction goes away
 
-Single pass over the instruction buffer. Match on 2-3 instruction windows.
+An instruction that something jumps to is left alone, and every jump is moved by where its target went.
 
 ### Rich diagnostics
 
@@ -172,13 +173,13 @@ Errors include the source line, an underline pointing to the problem, and a sugg
 
 ```
 error: pure function `compute` calls io function `println`
-  --> main.qala:7:5
+  --> main.qala:2:5
    |
-7  |     println("debug")
-   |     ^^^^^^^ this function has io effects
+2  |       println("debug")
+   |       ^^^^^^^^^^^^^^^^
    |
    = note: pure functions cannot call functions with io effects
-   = hint: remove the `is pure` annotation, or move the println outside this function
+   = hint: remove the `is pure` annotation, or refactor to remove the io call
 ```
 
 Five warning categories (yellow, non-blocking):
@@ -198,4 +199,4 @@ Every bytecode instruction records the source line it came from. Runtime errors 
 
 ### REPL mode
 
-The compiler supports REPL mode for the CLI. Each line compiles and executes immediately. Variables persist across lines. The playground's console panel also works as a REPL when no program is loaded.
+`qala repl` compiles and runs each line as you enter it, and variables stay for the next one.
