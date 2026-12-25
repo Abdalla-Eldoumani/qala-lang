@@ -1,0 +1,6 @@
+fn less(a: i64, b: i64) -> i64 is pure { a - b }
+
+fn main() {
+    println("{less(-9223372036854775807, 1)}")
+    println("{less(-2, 9223372036854775807)}")
+}
