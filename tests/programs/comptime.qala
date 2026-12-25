@@ -1,0 +1,15 @@
+// `comptime` runs while the program compiles, and leaves only its answer.
+fn main() {
+    println("{comptime twice(21)}")
+    println("{comptime fib(15)} {comptime shout("hi")} {comptime sqrt(16.0)}")
+    println("{comptime total([1, 2, 3])}")
+}
+
+fn twice(n: i64) -> i64 is pure { n * 2 }
+fn fib(n: i64) -> i64 is pure {
+    if n < 2 { return n }
+    fib(n - 1) + fib(n - 2)
+}
+fn shout(text: str) -> str is pure { "{text}!" }
+fn add(a: i64, b: i64) -> i64 is pure { a + b }
+fn total(xs: [i64]) -> i64 is pure { reduce(xs, 0, add) }
