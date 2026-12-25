@@ -68,8 +68,10 @@ It takes functions, `if`, loops and arithmetic on integers and bools, and it can
 print them. For strings as values, floats, arrays, structs, enums, `match` and
 `defer` it stops with an error that names the part it can't do.
 
-What it does take behaves the same as on the virtual machine, and that includes
-going wrong. Overflow and division by zero print the same message and exit with
-the same code. `verify.sh` builds every program in `tests/programs` that the
+What it does take behaves the same as on the virtual machine. Overflow and
+division by zero print the same message and exit with the same code. The one
+difference is recursion. The virtual machine stops with an error at 1,024 calls
+inside each other, and the assembly keeps going until the stack is full and then
+crashes. `verify.sh` builds every program in `tests/programs` that the
 backend can take, runs it under QEMU, and holds it to the same output file as the
 virtual machine. `cargo run --example agree` does it with random programs.
