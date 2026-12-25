@@ -1,0 +1,6 @@
+fn forever(n: i64) -> i64 is pure { forever(n + 1) + 1 }
+
+fn main() {
+    println("before")
+    println("{forever(0)}")
+}
