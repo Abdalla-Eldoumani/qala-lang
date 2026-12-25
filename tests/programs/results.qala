@@ -1,0 +1,28 @@
+fn parse(n: i64) -> Result<i64, str> is pure {
+    if n < 0 { return Err("negative") }
+    return Ok(n)
+}
+fn twice(n: i64) -> Result<i64, str> is pure {
+    let v = parse(n)?
+    return Ok(v * 2)
+}
+fn find(n: i64) -> Option<i64> is pure {
+    if n > 3 { return Some(n) }
+    return None
+}
+fn next(n: i64) -> Option<i64> is pure { Some(find(n)? + 1) }
+
+struct Config { port: i64 }
+fn Config.default() -> Config is pure { Config { port: 80 } }
+fn load(ok: bool) -> Result<Config, str> is pure {
+    if ok { return Ok(Config { port: 8080 }) }
+    Err("no file")
+}
+
+fn main() {
+    println("{twice(4)} {twice(-4)} {twice(-4) or 0}")
+    println("{find(5) or 0} {find(1) or 0} {100 + (find(1) or 7)}")
+    println("{next(5)} {next(1)}")
+    let config = load(false) or Config.default()
+    println("{config.port} {(load(true) or Config.default()).port}")
+}
