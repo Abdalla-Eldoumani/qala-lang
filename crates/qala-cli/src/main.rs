@@ -7,8 +7,6 @@
 //! and exit codes.
 
 mod commands;
-mod diagnostics;
-mod pipeline;
 mod repl;
 
 use std::path::PathBuf;
