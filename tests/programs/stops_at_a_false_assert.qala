@@ -1,0 +1,5 @@
+fn main() is io, panic {
+    assert(1 + 1 == 2)
+    println("fine so far")
+    assert(1 + 1 == 3)
+}
