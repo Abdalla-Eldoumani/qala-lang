@@ -421,6 +421,8 @@ pub struct Vm {
     /// appended, so a typo never poisons later evaluations. empty for a VM
     /// that is not used as a REPL.
     repl_history: Vec<String>,
+    /// how many console entries the accepted REPL lines print when they re-run.
+    repl_printed: usize,
 }
 
 impl Vm {
@@ -447,6 +449,7 @@ impl Vm {
             globals: Vec::new(),
             src,
             repl_history: Vec::new(),
+            repl_printed: 0,
         }
     }
 
@@ -459,8 +462,7 @@ impl Vm {
     /// later call rebuilds the program from the whole accumulated source.
     ///
     /// the empty `Program` has no chunks, so this VM must not be `run()`
-    /// directly -- `repl_eval` is the only entry point for a REPL VM. the
-    /// persistent `console` / `leak_log` accumulate across `repl_eval` calls.
+    /// directly -- `repl_eval` is the only entry point for a REPL VM.
     pub fn new_repl() -> Vm {
         Vm {
             program: Program::new(),
@@ -472,6 +474,7 @@ impl Vm {
             globals: Vec::new(),
             src: String::new(),
             repl_history: Vec::new(),
+            repl_printed: 0,
         }
     }
 
@@ -567,7 +570,8 @@ impl Vm {
             .frame()
             .ok()
             .and_then(|f| {
-                let ip = f.ip;
+                // `ip` moved past the instruction before its handler ran.
+                let ip = f.ip.saturating_sub(1);
                 self.chunk()
                     .ok()
                     .and_then(|c| c.source_lines.get(ip).copied())
@@ -1880,6 +1884,11 @@ impl Vm {
         self.dispatch_one()
     }
 
+    /// what the program has printed since the last call.
+    pub fn take_output(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.console)
+    }
+
     /// snapshot the VM's execution state for the playground's step-through.
     ///
     /// the [`VmState`] carries the current chunk index and instruction
@@ -1995,11 +2004,10 @@ impl Vm {
     ///
     /// on a lexer / parser / typechecker / codegen error the error is returned
     /// and `source` is NOT appended to the history -- a line that does not
-    /// compile cannot poison later evaluations. the persistent `console` and
-    /// `leak_log` survive across calls so output accumulates; the heap is
-    /// naturally rebuilt each call because the whole program re-runs from
-    /// scratch (correct and simplest -- there is no stale heap state).
+    /// compile cannot poison later evaluations. the console is left holding
+    /// what this line printed.
     pub fn repl_eval(&mut self, source: &str) -> Result<Value, QalaError> {
+        self.console.clear();
         let kind = classify_repl_line(source);
         let combined = self.build_repl_source(source, kind);
 
@@ -2021,10 +2029,13 @@ impl Vm {
                 })
         })?;
 
-        // run the freshly built program against a reset executable state --
-        // a fresh value stack, a fresh heap, a frame at the entry point --
-        // but KEEP the persistent console / leak_log so output accumulates.
-        let result = self.run_repl_program(program, &combined, kind)?;
+        // the earlier lines run again, so drop what they print and keep only
+        // this line's output, even when the line fails halfway.
+        let result = self.run_repl_program(program, &combined, kind);
+        let printed = self.console.len();
+        self.console.drain(..self.repl_printed.min(printed));
+        let result = result?;
+        self.repl_printed = printed;
 
         // the line compiled and ran: it is now part of the accumulated source.
         self.repl_history.push(source.to_string());
@@ -2080,11 +2091,10 @@ impl Vm {
     /// run a freshly compiled REPL `program` and recover the result value.
     ///
     /// resets the executable state (a fresh value stack, a fresh heap, the
-    /// entry frame) while keeping the persistent `console` / `leak_log`, then
-    /// runs to completion. the result is the `__repl_result` local of the
-    /// `__repl_main` frame, captured the instant before that frame's `RETURN`
-    /// executes; when the line was a statement or an item there is no such
-    /// local and the result is `void`.
+    /// entry frame), then runs to completion. the result is the
+    /// `__repl_result` local of the `__repl_main` frame, captured the instant
+    /// before that frame's `RETURN` executes; when the line was a statement or
+    /// an item there is no such local and the result is `void`.
     fn run_repl_program(
         &mut self,
         program: Program,
@@ -4379,26 +4389,15 @@ fn main() -> i64 is pure {
     }
 
     #[test]
-    fn repl_keeps_the_console_buffer_across_calls() {
-        // the persistence contract: a REPL call resets the value stack, heap,
-        // and frames but KEEPS the console buffer so output accumulates across
-        // calls. now that `call_stdlib` is wired, a REPL `println` line writes
-        // a real console entry -- the test drives it end to end.
+    fn a_repl_line_shows_only_its_own_output() {
+        // the accepted lines run again before each new one.
         let mut vm = Vm::new_repl();
-        // a first call establishes a binding and a real program.
-        vm.repl_eval("let x = 1").expect("first call");
-        // a real println REPL line: the native stdlib writes the console.
-        vm.repl_eval("println(\"output one\")")
-            .expect("println call");
-        // a later REPL call rebuilds and re-runs the whole accumulated program.
-        vm.repl_eval("let y = 2").expect("a later call");
-        // the console entry from before the later call survived it.
-        assert!(
-            vm.console
-                .iter()
-                .any(|line| line.trim_end_matches('\n') == "output one"),
-            "a repl call must not clear the console -- output accumulates"
-        );
+        vm.repl_eval("println(\"one\")").expect("a println");
+        assert_eq!(vm.take_output(), ["one\n"]);
+        vm.repl_eval("let x = 2").expect("a let");
+        assert!(vm.take_output().is_empty());
+        vm.repl_eval("println(\"{x}\")").expect("another println");
+        assert_eq!(vm.take_output(), ["2\n"]);
     }
 
     #[test]
