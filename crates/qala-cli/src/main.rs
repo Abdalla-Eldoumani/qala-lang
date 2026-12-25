@@ -61,7 +61,7 @@ enum Commands {
 enum Target {
     /// the bytecode VM -- writes an optimized bytecode disassembly listing
     Bytecode,
-    /// the ARM64 assembly backend (not available until a later release)
+    /// AArch64 assembly, for programs that use integers and bools
     Arm64,
 }
 
