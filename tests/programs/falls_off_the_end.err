@@ -1,0 +1,7 @@
+error: function `sign` is declared to return i64 but its body has no value
+  --> falls_off_the_end.qala:3:1
+   |
+3  |   }
+   |   ^
+   |
+
