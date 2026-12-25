@@ -1,0 +1,65 @@
+error: comptime block calls io function `roll`
+  --> comptime_errors.qala:6:22
+   |
+6  |       let a = comptime roll()
+   |                        ^^^^^^
+   |
+   = note: `comptime` runs while the program compiles, so it can only call pure functions
+
+error: comptime block calls io function `maybe`
+  --> comptime_errors.qala:7:22
+   |
+7  |       let b = comptime maybe()
+   |                        ^^^^^^^
+   |
+   = note: `comptime` runs while the program compiles, so it can only call pure functions
+
+error: comptime result of type `[i64]` is not representable as a constant (only primitives and strings)
+  --> comptime_errors.qala:8:13
+   |
+8  |       let c = comptime list()
+   |               ^^^^^^^^^^^^^^^
+   |
+
+error: `n` only gets its value when the program runs, so `comptime` can't use it
+  --> comptime_errors.qala:10:26
+   |
+10 |       let d = comptime abs(n)
+   |                            ^
+   |
+
+warning: unused variable `a`
+  --> comptime_errors.qala:6:5
+   |
+6  |       let a = comptime roll()
+   |       ^^^^^^^^^^^^^^^^^^^^^^^
+   |
+
+warning: unused variable `b`
+  --> comptime_errors.qala:7:5
+   |
+7  |       let b = comptime maybe()
+   |       ^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+
+warning: unused variable `c`
+  --> comptime_errors.qala:8:5
+   |
+8  |       let c = comptime list()
+   |       ^^^^^^^^^^^^^^^^^^^^^^^
+   |
+
+warning: unused variable `n`
+  --> comptime_errors.qala:9:5
+   |
+9  |       let n = 3
+   |       ^^^^^^^^^
+   |
+
+warning: unused variable `d`
+  --> comptime_errors.qala:10:5
+   |
+10 |       let d = comptime abs(n)
+   |       ^^^^^^^^^^^^^^^^^^^^^^^
+   |
+
