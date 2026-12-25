@@ -1,0 +1,7 @@
+error: assertion failed
+  --> stops_at_a_false_assert.qala:4:5
+   |
+4  |       assert(1 + 1 == 3)
+   |       ^^^^^^^^^^^^^^^^^^
+   |
+
