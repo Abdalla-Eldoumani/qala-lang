@@ -98,8 +98,7 @@ pub struct ReplResult {
     /// the evaluated line's value, rendered and type-tagged; `Some` on
     /// success, `None` on an error.
     pub value: Option<crate::vm::StateValue>,
-    /// the persistent REPL console output, accumulated across every prior
-    /// REPL call.
+    /// what this line printed.
     pub console: Vec<String>,
     /// the error diagnostic; `Some` on a failed line, `None` otherwise.
     pub error: Option<crate::diagnostics::MonacoDiagnostic>,
@@ -413,8 +412,7 @@ impl Qala {
     /// evaluate one line of REPL source against the persistent REPL VM.
     ///
     /// the REPL VM accumulates accepted lines, so a `let` binding from an
-    /// earlier call is in scope for this one and the console accumulates
-    /// across calls. on success the line's value is rendered to a
+    /// earlier call is in scope for this one. on success the line's value is rendered to a
     /// `StateValue`; on any error -- lex, parse, type, codegen, or runtime --
     /// the diagnostic is returned and the line is not added to history, so a
     /// typo cannot poison later calls. never panics, never throws.
@@ -834,35 +832,10 @@ mod tests {
     }
 
     #[test]
-    fn repl_eval_core_console_persists_across_calls() {
+    fn repl_eval_core_returns_only_the_new_output() {
         let mut qala = Qala::new();
-        let first = qala.repl_eval_core("println(\"one\")");
-        assert!(
-            first.ok,
-            "the first println line should evaluate: {:?}",
-            first.error
-        );
-        let first_len = first.console.len();
-        assert!(
-            first_len > 0,
-            "the first println should produce console output"
-        );
-        let second = qala.repl_eval_core("println(\"two\")");
-        assert!(
-            second.ok,
-            "the second println line should evaluate: {:?}",
-            second.error
-        );
-        assert!(
-            second.console.len() > first_len,
-            "the console should accumulate across calls: {:?}",
-            second.console,
-        );
-        assert!(
-            second.console.iter().any(|l| l.contains("one")),
-            "the earlier output should still be present: {:?}",
-            second.console,
-        );
+        assert_eq!(qala.repl_eval_core("println(\"one\")").console, ["one\n"]);
+        assert_eq!(qala.repl_eval_core("println(\"two\")").console, ["two\n"]);
     }
 
     // ---- reset ------------------------------------------------------------
