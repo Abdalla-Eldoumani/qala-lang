@@ -1,0 +1,10 @@
+fn main() {
+    let xs = [1]
+    println("start")
+    while true {
+        println("len {len(xs)}")
+        if len(xs) >= 3 { break }
+        push(xs, 0)
+    }
+    println("done")
+}
