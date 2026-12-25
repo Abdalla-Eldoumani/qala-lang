@@ -1,0 +1,15 @@
+// names that mean something to an assembler or to the C library.
+fn x0(n: i64) -> i64 is pure { n + 1 }
+fn sp(n: i64) -> i64 is pure { x0(n) * 2 }
+fn lr() -> i64 is pure { 7 }
+fn printf(a: i64, b: i64) -> i64 is pure { a - b }
+fn write() -> i64 is pure { 3 }
+fn exit(x1: i64) -> i64 is pure { let w0 = x1 * 10 w0 + write() }
+fn add(eq: i64, ne: i64) -> i64 is pure { eq + ne }
+fn define(n: i64) -> i64 is pure { n }
+fn len2(shift: i64) -> i64 is pure { define(shift) }
+
+fn main() {
+    println("len(xs) = {x0(1)} {sp(1)} {lr()} define(fp) ")
+    println("{printf(5, 3)} {exit(4)} {add(1, 2)} {len2(9)} incr eval")
+}
