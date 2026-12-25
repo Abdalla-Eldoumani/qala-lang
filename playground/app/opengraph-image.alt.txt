@@ -1,0 +1,1 @@
+Qala. A function can say what it does, and the compiler checks that it is true. A function called total says it is pure, and a red thread shows that it calls a function that prints.
