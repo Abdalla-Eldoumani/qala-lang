@@ -1,0 +1,16 @@
+fn sign(x: i64) -> i64 is pure {
+    if x < 0 { return -1 } else { return 1 }
+}
+fn grade(n: i64) -> str is pure {
+    if n >= 90 { return "A" }
+    else if n >= 80 { return "B" }
+    else { return "C" }
+}
+fn search(n: i64) -> i64 is pure {
+    while true {
+        if n > 3 { return n }
+        return -1
+    }
+}
+
+fn main() { println("{sign(-4)} {grade(85)} {search(9)}") }
