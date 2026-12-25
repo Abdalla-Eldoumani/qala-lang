@@ -1,6 +1,7 @@
-//! the interactive qala REPL -- a reedline loop driving a persistent VM.
+//! `qala repl`: each line runs on a VM that remembers the ones before it.
 
 use std::borrow::Cow;
+use std::io::IsTerminal;
 use std::path::PathBuf;
 
 use qala_compiler::vm::Vm;
@@ -27,10 +28,46 @@ impl Prompt for QalaPrompt {
     }
 }
 
+/// run one line and show what it printed and what it came to. false when the
+/// line asks to leave.
+fn answer(vm: &mut Vm, line: &str) -> bool {
+    let line = line.trim();
+    if line.is_empty() {
+        return true;
+    }
+    if line == ":quit" || line == ":q" {
+        return false;
+    }
+    let result = vm.repl_eval(line);
+    let output = vm.take_output().concat();
+    print!("{output}");
+    if !output.is_empty() && !output.ends_with('\n') {
+        println!();
+    }
+    match result {
+        Ok(value) => {
+            let (rendered, type_name) = vm.render_value(value);
+            if type_name != "void" {
+                println!("{rendered} : {type_name}");
+            }
+        }
+        // the line is right above, so the message is enough.
+        Err(err) => eprintln!("error: {}", err.message()),
+    }
+    true
+}
+
 /// run the interactive qala REPL. returns the process exit code.
 pub fn run_repl() -> std::process::ExitCode {
-    // a persistent REPL VM: bindings and console output carry across lines.
     let mut vm = Vm::new_repl();
+    vm.open_file = crate::commands::open_file;
+
+    // lines from a pipe or a file have nobody to edit them.
+    if !std::io::stdin().is_terminal() {
+        let mut lines = std::io::stdin().lines().map_while(Result::ok);
+        while lines.next().is_some_and(|line| answer(&mut vm, &line)) {}
+        return std::process::ExitCode::SUCCESS;
+    }
 
     // file-backed history under the user's home dir; an in-memory history
     // is the fallback if the path cannot be opened.
@@ -51,29 +88,8 @@ pub fn run_repl() -> std::process::ExitCode {
     loop {
         match editor.read_line(&QalaPrompt) {
             Ok(Signal::Success(line)) => {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                // optional explicit-quit command in addition to ctrl-d.
-                if trimmed == ":quit" || trimmed == ":q" {
+                if !answer(&mut vm, &line) {
                     break;
-                }
-                let result = vm.repl_eval(trimmed);
-                let output = vm.take_output().concat();
-                print!("{output}");
-                if !output.is_empty() && !output.ends_with('\n') {
-                    println!();
-                }
-                match result {
-                    Ok(value) => {
-                        let (rendered, type_name) = vm.render_value(value);
-                        if type_name != "void" {
-                            println!("{rendered} : {type_name}");
-                        }
-                    }
-                    // the line is right above, so the message is enough.
-                    Err(err) => eprintln!("error: {}", err.message()),
                 }
             }
             // ctrl-d ends the session cleanly.
