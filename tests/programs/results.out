@@ -1,0 +1,4 @@
+Result::Ok(8) Result::Err(negative) 0
+5 0 107
+Option::Some(6) Option::None
+80 8080
