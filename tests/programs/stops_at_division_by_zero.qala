@@ -1,0 +1,11 @@
+fn ratio(a: i64, b: i64) -> i64 is pure {
+    let scale = 100
+
+    a * scale / b
+}
+
+fn main() {
+    println("{ratio(1, 2)}")
+    println("{ratio(1, 0)}")
+    println("not reached")
+}
