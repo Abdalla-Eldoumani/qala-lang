@@ -1,0 +1,136 @@
+error: pure function `in_a_struct` calls `b.f`, and nothing says what `b.f` can do
+  --> effects_hide_nowhere.qala:18:5
+   |
+18 |       b.f(1)
+   |       ^^^^^^
+   |
+   = note: so it counts as doing everything
+   = hint: write what it can do: `fn(i64) -> i64 is pure`
+
+error: pure function `in_an_array` calls io function `fs[0]`
+  --> effects_hide_nowhere.qala:22:5
+   |
+22 |       fs[0](1)
+   |       ^^^^^^^^
+   |
+   = note: it gets there through fs[0] -> shout
+   = note: pure functions cannot call functions with io effects
+   = hint: remove the `is pure` annotation, or refactor to remove the io call
+
+error: pure function `in_an_enum` calls `f`, and nothing says what `f` can do
+  --> effects_hide_nowhere.qala:26:20
+   |
+26 |           Full(f) => f(1),
+   |                      ^^^^
+   |
+   = note: so it counts as doing everything
+   = hint: write what it can do: `fn(i64) -> i64 is pure`
+
+error: pure function `returned` calls `f`, and nothing says what `f` can do
+  --> effects_hide_nowhere.qala:32:5
+   |
+32 |       f(1)
+   |       ^^^^
+   |
+   = note: so it counts as doing everything
+   = hint: write what it can do: `fn(i64) -> i64 is pure`
+
+error: pure function `after_a_question_mark` calls io function `fail`
+  --> effects_hide_nowhere.qala:34:61
+   |
+34 |   fn after_a_question_mark() -> Result<i64, str> is pure { Ok(fail()?) }
+   |                                                               ^^^^^^
+   |
+   = note: pure functions cannot call functions with io effects
+   = hint: remove the `is pure` annotation, or refactor to remove the io call
+
+error: pure function `in_a_fallback` calls io function `shout`
+  --> effects_hide_nowhere.qala:35:49
+   |
+35 |   fn in_a_fallback() -> i64 is pure { Err("x") or shout(1) }
+   |                                                   ^^^^^^^^
+   |
+   = note: pure functions cannot call functions with io effects
+   = hint: remove the `is pure` annotation, or refactor to remove the io call
+
+error: pure function `in_an_arm` calls io function `shout`
+  --> effects_hide_nowhere.qala:36:48
+   |
+36 |   fn in_an_arm() -> i64 is pure { match 1 { 1 => shout(1), _ => 0 } }
+   |                                                  ^^^^^^^^
+   |
+   = note: pure functions cannot call functions with io effects
+   = hint: remove the `is pure` annotation, or refactor to remove the io call
+
+error: pure function `in_a_guard` calls io function `shout`
+  --> effects_hide_nowhere.qala:37:49
+   |
+37 |   fn in_a_guard() -> i64 is pure { match 1 { n if shout(n) == 1 => 1, _ => 0 } }
+   |                                                   ^^^^^^^^
+   |
+   = note: pure functions cannot call functions with io effects
+   = hint: remove the `is pure` annotation, or refactor to remove the io call
+
+error: pure function `in_a_string` calls io function `shout`
+  --> effects_hide_nowhere.qala:38:37
+   |
+38 |   fn in_a_string() -> str is pure { "{shout(1)}" }
+   |                                       ^^^^^^^^
+   |
+   = note: pure functions cannot call functions with io effects
+   = hint: remove the `is pure` annotation, or refactor to remove the io call
+
+error: pure function `in_a_defer` calls io function `shout`
+  --> effects_hide_nowhere.qala:39:33
+   |
+39 |   fn in_a_defer() is pure { defer shout(1) }
+   |                                   ^^^^^^^^
+   |
+   = note: pure functions cannot call functions with io effects
+   = hint: remove the `is pure` annotation, or refactor to remove the io call
+
+error: pure function `in_a_method` calls io function `Dog.bark`
+  --> effects_hide_nowhere.qala:40:35
+   |
+40 |   fn in_a_method() -> i64 is pure { Dog { name: "Rex" }.bark() }
+   |                                     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: pure functions cannot call functions with io effects
+   = hint: remove the `is pure` annotation, or refactor to remove the io call
+
+error: pure function `through_an_interface` calls `Speaker.speak`, and nothing says what `Speaker.speak` can do
+  --> effects_hide_nowhere.qala:41:54
+   |
+41 |   fn through_an_interface(s: Speaker) -> str is pure { s.speak() }
+   |                                                        ^^^^^^^^^
+   |
+   = note: so it counts as doing everything
+   = hint: write what it can do: `fn speak(self) -> str is pure`
+
+error: pure function `on_the_right_of_and` calls io function `shout`
+  --> effects_hide_nowhere.qala:42:53
+   |
+42 |   fn on_the_right_of_and() -> bool is pure { false && shout(1) == 1 }
+   |                                                       ^^^^^^^^
+   |
+   = note: pure functions cannot call functions with io effects
+   = hint: remove the `is pure` annotation, or refactor to remove the io call
+
+error: pure function `in_a_file` calls io function `close`
+  --> effects_hide_nowhere.qala:43:26
+   |
+43 |   fn in_a_file() is pure { close(open("a.txt")) }
+   |                            ^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: pure functions cannot call functions with io effects
+   = hint: remove the `is pure` annotation, or refactor to remove the io call
+
+error: pure function `in_a_file` calls io function `open`
+  --> effects_hide_nowhere.qala:43:32
+   |
+43 |   fn in_a_file() is pure { close(open("a.txt")) }
+   |                                  ^^^^^^^^^^^^^
+   |
+   = note: pure functions cannot call functions with io effects
+   = hint: remove the `is pure` annotation, or refactor to remove the io call
+
