@@ -1,0 +1,18 @@
+enum Light { Red, Green, Yellow }
+enum Pair { Both(Light, bool), Neither }
+
+fn missing_a_variant(l: Light) -> str { match l { Red => "stop", Green => "go" } }
+fn a_guard_can_say_no(l: Light) -> str { match l { x if false => "never" } }
+fn missing_a_number(n: i64) -> str { match n { 1 => "one", 2 => "two" } }
+fn missing_none(o: Option<i64>) -> i64 { match o { Some(n) => n } }
+fn missing_a_bool(b: bool) -> i64 { match b { true => 1 } }
+fn missing_inside(p: Pair) -> i64 {
+    match p {
+        Both(Red, _) => 1,
+        Both(_, true) => 2,
+        Neither => 3,
+    }
+}
+fn misspelled(l: Light) -> str { match l { Red => "stop", Gren => "go", Yellow => "slow" } }
+
+fn main() { }
