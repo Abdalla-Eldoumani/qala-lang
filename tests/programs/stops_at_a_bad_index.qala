@@ -1,0 +1,4 @@
+fn main() {
+    let xs = [10, 20, 30]
+    for i in 0..4 { println("{xs[i]}") }
+}
