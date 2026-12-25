@@ -1,0 +1,7 @@
+error: division by zero
+  --> output_before_an_error.qala:4:5
+   |
+4  |       a * scale / b
+   |       ^^^^^^^^^^^^^
+   |
+
