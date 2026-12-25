@@ -1,0 +1,12 @@
+struct Dog { name: str }
+fn Dog.call(self, times: i64 = 2, mark: str = "!") { for i in 0..times { print(self.name + mark) } println("") }
+fn greet(name: str, punct: str = "!") { println(name + punct) }
+
+fn main() {
+    greet("hi")
+    greet("hi", "?")
+    let dog = Dog { name: "Rex" }
+    dog.call()
+    dog.call(1)
+    dog.call(1, "?")
+}
