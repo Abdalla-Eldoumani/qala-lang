@@ -1,0 +1,14 @@
+fn main() {
+    let name = "qala"
+    println("hello, " + name)
+    println("a" + "b" + "{1 + 2}")
+    println("{"nested {"twice {name}"}"} and {match 1 { 1 => "a match", _ => "" }}")
+    println("a tab\tand a \"quote\" and a \\ and a \{brace\}")
+    println("{len("héllo")} {len("")} 100%")
+    print("no newline, ")
+    print("then one\n")
+    println("")
+    println("قال 🐪")
+    println("{0.1 + 0.2} {10.0 / 4.0} {7.0 % 4.0} {-1.5} {1.0}")
+    println("{1.0 / 0.0} {0.0 / 0.0 == 0.0 / 0.0} {sqrt(2.0)} {abs(-3)} {abs(-3.5)}")
+}
