@@ -5,6 +5,50 @@ All notable changes to Qala are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - Unreleased
+
+### Fixed
+
+- The purity check follows functions that are passed around. A pure function
+  could print by handing a printing function to `map`, `filter` or `reduce`, by
+  calling one through a variable, a field or a parameter, and through a long
+  enough chain of calls. All of these are errors now, and the error says which
+  calls lead to the effect.
+- `if a && !b` and `if a || !b` took the wrong branch, and `while true` stopped
+  with an error after its first round.
+- A `match` inside a bigger expression gave wrong numbers, a struct literal with
+  its fields in another order mixed them up, a pattern like `Circle(0.0)` matched
+  every circle, and `defer` could close the wrong file when a name was used twice.
+- `"a" + name`, `if !done {`, `x |> f(1)` with a function of your own, a `match`
+  on an enum without data, `for i in 0..n` and `return None` work.
+- A runtime error names the line it happened on, and what the program printed
+  before it stays on the screen.
+- `println` in `qala run` no longer leaves an empty line behind, and the REPL
+  shows what a line prints.
+- `heap exhausted` on small programs. Memory that a program can't reach any more
+  is freed, and most integers need none.
+
+### Added
+
+- Interfaces work: a value can be used as an interface it satisfies, and the
+  method is looked up while the program runs.
+- A function can list its effects, `is io, panic`, and a function type can say
+  what the function does, `fn(i64) -> i64 is io`.
+- `.0` and `.1` on tuples, negative numbers in patterns, and `==` that compares
+  arrays, structs, enums and tuples by what is in them.
+- The ARM64 output stops on overflow and division by zero, like the virtual
+  machine, and prints bools and any number of values in one string.
+- `cargo run --example agree` compares the two backends on random programs.
+
+### Changed
+
+- `open` reads the file when a program runs from the command line. It used to
+  hand out an empty one everywhere. In the browser it still does.
+- Error messages start with the name of the file.
+- gcc takes the ARM64 output as it is. It no longer goes through `m4`.
+- A function without an effect that calls a function it was given counts as doing
+  everything, unless the type of that function says what it does.
+
 ## [0.1.1] - 2026-05-19
 
 A metadata-only patch. No functional changes from 0.1.0.
