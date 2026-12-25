@@ -60,23 +60,19 @@ There are six primitive types:
 
 You build larger types out of the primitives:
 
+- An array, written `[i64]`: any number of `i64` values. `[1, 2, 3]` makes one,
+  and `push` and `pop` change its length.
 - A fixed-size array, written `[i64; 5]`: five `i64` values, length known at
   compile time.
-- A dynamic array, written `[i64]`: any number of `i64` values, length known at
-  runtime.
-
-In v1 an array literal is always a fixed-size `[T; N]`, and a fixed array is a
-separate type from a dynamic `[T]` that the compiler does not coerce between.
-A dynamic array value comes from `map`: `map([1, 2], id)` returns a `[i64]`. The
-`push` and `pop` built-ins, which need a dynamic array, work on the result of
-`map`.
-- A tuple: a fixed group of values, each with its own type.
+- A tuple: a fixed group of values, each with its own type. `(1, "one")` makes
+  one, and `.0` and `.1` read it.
 - A struct: named fields, each with its own type.
 - An enum: a type that is one of several named variants. A variant can carry
   data.
 - `Option<T>`: a value that is either `Some(T)` or `None`.
 - `Result<T, E>`: a value that is either `Ok(T)` or `Err(E)`.
-- A function type: the type of a function value you can pass around.
+- A function type, written `fn(i64) -> bool`: the type of a function you can pass
+  around, keep in a struct or return. `fn(str)` is one that returns nothing.
 
 ### type inference
 
@@ -105,15 +101,17 @@ promise that what you write is what happens.
 Every function has an effect. The effect says what the function does to the
 world beyond returning a value. There are four:
 
-- `pure`: the function only computes. It cannot print, cannot grow an array,
-  cannot fail at runtime. Given the same arguments, it always does the same
-  thing.
+- `pure`: the function only computes. It can't print, can't change an array it
+  was given and can't call `assert`. Given the same arguments, it always does the
+  same thing. It can still fail. Dividing by zero, overflowing, reading past the
+  end of an array or recursing too deep stops the program with an error.
 - `io`: the function does input or output. It can use the console or a file
   handle.
-- `alloc`: the function grows a dynamic array on the heap, with `push` or `pop`.
-- `panic`: the function can fail at runtime, because it calls `assert`.
+- `alloc`: the function changes the length of an array, with `push` or `pop`.
+- `panic`: the function can stop the program itself, because it calls `assert`.
 
-You write the effect after the signature with the `is` keyword.
+You write the effect after the signature with the `is` keyword. A function that
+does more than one thing lists them: `is io, panic`.
 
 ```
 fn square(x: i64) -> i64 is pure {
@@ -138,12 +136,12 @@ Here is the `effects` example. The commented-out function shows what the rule
 catches.
 
 ```
-// Pure functions only compute. They cannot print, allocate, or crash.
+// Pure functions only compute. They can't print or call anything that does.
 fn square(x: i64) -> i64 is pure {
     return x * x
 }
 
-// IO functions can do anything, including call pure functions.
+// IO functions can print, and they can call pure functions.
 fn display(label: str, value: i64) is io {
     println("{label}: {value}")
 }
@@ -172,6 +170,25 @@ If the body prints, the function is `io`. If the body only computes, it is
 compiler checks the body against it. An effect you wrote is a claim the compiler
 verifies. An effect you left off is a fact the compiler reports.
 
+### functions you pass along
+
+A function you hand to another one brings its effect with it. If `shout` prints,
+then `map(xs, shout)` prints, and a pure function can't do that either.
+
+When you write a function that takes one, you can say what it may do:
+
+```
+fn twice(f: fn(i64) -> i64 is io, x: i64) -> i64 is io {
+    return f(f(x))
+}
+```
+
+`f` may print here, so `twice` is `io`. Write `is pure` instead and `twice` can
+be pure, but then it only takes pure functions. If you write neither and `twice`
+says `is pure`, the compiler rejects the call to `f`, because nothing says what
+`f` can do. A type that returns a function needs brackets around it:
+`-> (fn(i64) -> i64 is io)`.
+
 ## defer
 
 `defer` schedules an expression to run when the current scope exits. It is how
@@ -188,7 +205,13 @@ fn read(path: str) is io {
 `defer close(f)` does not run `close(f)` now. It runs it when the block ends.
 Whichever way the block ends, `close(f)` runs first.
 
-That last point is the reason `defer` is useful. A function can exit several
+A program that stops with an error, like dividing by zero, is the exception. It
+ends right there, and its files close with it.
+
+On your machine `open` reads a real file. In the browser there are none, so it
+hands you an empty one.
+
+Covering every way out is the reason `defer` is useful. A function can exit several
 ways: it falls off the end, it hits a `return`, or an error propagates out of
 it with `?`. A `defer` runs on all of them. You write the cleanup once, next to
 the thing it cleans up, and you do not have to remember it at each exit.
@@ -361,7 +384,7 @@ The `?` operator propagates an error. `f.read_all()?` evaluates `read_all()`. If
 the result is `Ok(content)`, the expression is `content` and the program goes
 on. If it is `Err(e)`, the `?` returns `Err(e)` from the whole function right
 there. You can only use `?` in a function whose return type is a compatible
-`Result` or `Option`.
+`Result` or `Option`, and not inside a `defer`.
 
 The `or` operator supplies a fallback. `expr or fallback` evaluates `expr`. If
 it succeeds, you get the success value. If it fails, you get `fallback`. The
@@ -434,6 +457,43 @@ methods the interface lists, with matching signatures. There is no `implements`
 declaration. If `Point` has a `to_string(self) -> str` method, `Point` is
 `Printable`, and you did not have to say so.
 
+```
+interface Printable {
+    fn to_string(self) -> str is pure
+}
+
+struct Point { x: f64, y: f64 }
+
+fn Point.to_string(self) -> str is pure {
+    return "({self.x}, {self.y})"
+}
+
+fn show(p: Printable) is io {
+    println(p.to_string())
+}
+
+fn main() is io {
+    show(Point { x: 1.0, y: 2.5 })
+}
+```
+
+This prints `(1, 2.5)`. Which `to_string` runs is decided while the program runs,
+by the value. The `is pure` in the interface matters: it's what lets `show` be
+`is io` and nothing more. Leave it off and calling the method counts as doing
+everything.
+
+## default arguments
+
+A parameter can have a default, and then a call may leave it out.
+
+```
+fn add(a: i64, b: i64 = 10) -> i64 is pure {
+    return a + b
+}
+```
+
+`add(1)` is `11` and `add(1, 2)` is `3`.
+
 ## comptime
 
 An expression or block prefixed with `comptime` runs during compilation, not at
@@ -487,6 +547,6 @@ You now have the whole language. The bundled examples in
 `playground/public/examples/` are the code from this guide; open them in the
 playground and step through them.
 
-For the design rationale, why effects instead of monads, why scope-bound
-`defer`, why `comptime`, read `language-spec.md`. For the built-in functions
-with their signatures and effects, read `stdlib-reference.md`.
+For why each feature is there, read `language-spec.md`. For the built-in
+functions with their signatures and effects, read `stdlib-reference.md`. For how
+the compiler does it, read `how-it-works.md`.
