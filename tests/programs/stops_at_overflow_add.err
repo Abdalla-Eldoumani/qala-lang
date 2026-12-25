@@ -1,0 +1,7 @@
+error: integer overflow
+  --> stops_at_overflow_add.qala:1:1
+   |
+1  |   fn next(n: i64) -> i64 is pure { n + 1 }
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+
