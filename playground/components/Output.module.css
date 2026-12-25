@@ -1,0 +1,58 @@
+.output h2 {
+  margin-bottom: 12px;
+}
+
+.terminal {
+  padding: 18px 24px;
+  border-radius: 4px;
+  background: var(--ink);
+  color: #dfece4;
+  font: 400 18px/1.5 var(--code);
+}
+
+.terminal p,
+.terminal pre {
+  margin: 0;
+  overflow-x: auto;
+  font: inherit;
+}
+
+.terminal pre + pre {
+  margin-top: 1em;
+}
+
+.wrong {
+  color: #ff9a86;
+}
+
+.terminal form {
+  display: flex;
+  align-items: center;
+  gap: 1ch;
+  margin-top: 10px;
+}
+
+.terminal input {
+  flex: 1;
+  min-width: 0;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+}
+
+.terminal input::placeholder {
+  color: #7f9b90;
+  opacity: 1;
+}
+
+.terminal input:focus-visible {
+  outline: none;
+  box-shadow: inset 0 -2px 0 #dfece4;
+}
+
+.answer {
+  white-space: pre-wrap;
+}
