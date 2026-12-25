@@ -1,0 +1,82 @@
+error: pure function `direct` calls io function `shout`
+  --> impure_callbacks.qala:15:49
+   |
+15 |   fn direct(xs: [i64]) -> [i64] is pure { map(xs, shout) }
+   |                                                   ^^^^^
+   |
+   = note: pure functions cannot call functions with io effects
+   = hint: remove the `is pure` annotation, or refactor to remove the io call
+
+error: pure function `pipeline` calls io function `shout`
+  --> impure_callbacks.qala:16:53
+   |
+16 |   fn pipeline(xs: [i64]) -> [i64] is pure { xs |> map(shout) }
+   |                                                       ^^^^^
+   |
+   = note: pure functions cannot call functions with io effects
+   = hint: remove the `is pure` annotation, or refactor to remove the io call
+
+error: pure function `filtered` calls io function `keep`
+  --> impure_callbacks.qala:17:54
+   |
+17 |   fn filtered(xs: [i64]) -> [i64] is pure { filter(xs, keep) }
+   |                                                        ^^^^
+   |
+   = note: pure functions cannot call functions with io effects
+   = hint: remove the `is pure` annotation, or refactor to remove the io call
+
+error: pure function `reduced` calls io function `add`
+  --> impure_callbacks.qala:18:54
+   |
+18 |   fn reduced(xs: [i64]) -> i64 is pure { reduce(xs, 0, add) }
+   |                                                        ^^^
+   |
+   = note: pure functions cannot call functions with io effects
+   = hint: remove the `is pure` annotation, or refactor to remove the io call
+
+error: pure function `renamed` calls io function `f`
+  --> impure_callbacks.qala:21:13
+   |
+21 |       map(xs, f)
+   |               ^
+   |
+   = note: it gets there through f -> shout
+   = note: pure functions cannot call functions with io effects
+   = hint: remove the `is pure` annotation, or refactor to remove the io call
+
+error: pure function `chosen` calls io function `match n { 0 => shout, _ => shout }`
+  --> impure_callbacks.qala:24:13
+   |
+24 |       map(xs, match n { 0 => shout, _ => shout })
+   |               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: it gets there through match n { 0 => shout, _ => shout } -> shout
+   = note: pure functions cannot call functions with io effects
+   = hint: remove the `is pure` annotation, or refactor to remove the io call
+
+error: pure function `given` calls `f`, and nothing says what `f` can do
+  --> impure_callbacks.qala:26:67
+   |
+26 |   fn given(xs: [i64], f: fn(i64) -> i64) -> [i64] is pure { map(xs, f) }
+   |                                                                     ^
+   |
+   = note: so it counts as doing everything
+   = hint: write what it can do: `fn(i64) -> i64 is pure`
+
+error: pure function `builtin` calls io function `println`
+  --> impure_callbacks.qala:27:49
+   |
+27 |   fn builtin(xs: [str]) is pure { let _ = map(xs, println) }
+   |                                                   ^^^^^^^
+   |
+   = note: pure functions cannot call functions with io effects
+   = hint: remove the `is pure` annotation, or refactor to remove the io call
+
+error: `quiet_twice` is called with a function that is io here, and it only takes one that is pure
+  --> impure_callbacks.qala:31:50
+   |
+31 |   fn handed_over() -> [i64] is pure { map([shout], quiet_twice) }
+   |                                                    ^^^^^^^^^^^
+   |
+   = note: it is called with shout
+
