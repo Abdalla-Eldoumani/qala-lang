@@ -1,0 +1,68 @@
+enum Direction { North, South, East, West }
+enum Shape { Circle(i64), Rect(i64, i64), Empty }
+enum Maybe { Has(Option<i64>), Hasnt }
+
+fn opposite(d: Direction) -> Direction is pure {
+    match d {
+        North => South,
+        South => North,
+        East => West,
+        West => East,
+    }
+}
+
+fn describe(shape: Shape) -> str is pure {
+    match shape {
+        Circle(0) => "a point",
+        Circle(r) if r > 100 => "a big circle",
+        Circle(_) => "a circle",
+        Rect(w, h) if w == h => "a square",
+        Rect(0, _) => "a line",
+        Rect(w, h) => "{w} by {h}",
+        Empty => "nothing",
+    }
+}
+
+fn inside(m: Maybe) -> i64 is pure {
+    match m {
+        Has(Some(-1)) => 100,
+        Has(Some(n)) => n,
+        Has(None) => 0,
+        Hasnt => -5,
+    }
+}
+
+fn cost(kind: i64) -> i64 is pure {
+    // the 5 waits on the stack while the arms are tried.
+    return 5 + match kind { 1 => 10, 2 => 20, _ => 0 }
+}
+
+fn greet(name: str) -> str is pure {
+    match name {
+        "" => "hello, whoever",
+        "Sara" => "hi Sara",
+        other => "hello, {other}",
+    }
+}
+
+fn first(n: i64) -> i64 is pure {
+    let doubled = match n {
+        0 => { return -1 }
+        _ => n * 2,
+    }
+    return doubled
+}
+
+fn main() {
+    println("{opposite(North)} {opposite(West)}")
+    for shape in [Circle(0), Circle(101), Circle(7), Rect(2, 2), Rect(0, 3), Rect(4, 5), Empty] {
+        println(describe(shape))
+    }
+    println("{inside(Has(Some(-1)))} {inside(Has(Some(3)))} {inside(Has(None))} {inside(Hasnt)}")
+    println("{cost(1)} {cost(2)} {cost(3)}")
+    println("{greet("")}; {greet("Sara")}; {greet("Omar")}")
+    println("{first(0)} {first(4)}")
+    println("{[1, match 5 { 5 => 2, _ => 0 }, 3]}")
+    println("{match 2.5 { 2.5 => "yes", _ => "no" }} {match b'a' { b'b' => 1, _ => 2 }}")
+    println("{match true { true => "on", false => "off" }}")
+}
