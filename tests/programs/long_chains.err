@@ -1,0 +1,20 @@
+error: pure function `is_quiet` calls io function `a`
+  --> long_chains.qala:3:32
+   |
+3  |   fn is_quiet() -> i64 is pure { a() }
+   |                                  ^^^
+   |
+   = note: it gets there through a -> b -> c -> (11 more) -> o -> println
+   = note: pure functions cannot call functions with io effects
+   = hint: remove the `is pure` annotation, or refactor to remove the io call
+
+error: pure function `game` calls io function `ping`
+  --> long_chains.qala:26:28
+   |
+26 |   fn game() -> i64 is pure { ping(3) }
+   |                              ^^^^^^^
+   |
+   = note: it gets there through ping -> pong -> println
+   = note: pure functions cannot call functions with io effects
+   = hint: remove the `is pure` annotation, or refactor to remove the io call
+
