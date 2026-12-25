@@ -1,8 +1,8 @@
 name: CI
 
 # verifies the workspace and the playground on every push and pull request.
-# a single ubuntu job: the rust gate (format, clippy, tests), the wasm build,
-# then the playground typecheck, lint, and build.
+# a single ubuntu job: the rust gate (format, clippy, tests), the arm64 output
+# under qemu, the wasm build, then the playground typecheck, lint, and build.
 
 on: [push, pull_request]
 
@@ -35,6 +35,15 @@ jobs:
 
       - name: run the workspace tests
         run: cargo test --workspace
+
+      - name: install the aarch64 compiler and emulator
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu qemu-user
+
+      - name: run the test programs on aarch64
+        run: bash crates/qala-compiler/tests/arm64-roundtrip/verify.sh
+
+      - name: compare both backends on random programs
+        run: cargo run --example agree
 
       - name: install wasm-pack
         uses: taiki-e/install-action@v2
