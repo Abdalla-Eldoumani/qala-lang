@@ -1,0 +1,33 @@
+// every way to give `map`, `filter` and `reduce` a function that prints.
+fn shout(x: i64) -> i64 is io {
+    println("{x}")
+    x
+}
+fn keep(x: i64) -> bool is io {
+    println("{x}")
+    true
+}
+fn add(sum: i64, x: i64) -> i64 is io {
+    println("{x}")
+    sum + x
+}
+
+fn direct(xs: [i64]) -> [i64] is pure { map(xs, shout) }
+fn pipeline(xs: [i64]) -> [i64] is pure { xs |> map(shout) }
+fn filtered(xs: [i64]) -> [i64] is pure { filter(xs, keep) }
+fn reduced(xs: [i64]) -> i64 is pure { reduce(xs, 0, add) }
+fn renamed(xs: [i64]) -> [i64] is pure {
+    let f = shout
+    map(xs, f)
+}
+fn chosen(xs: [i64], n: i64) -> [i64] is pure {
+    map(xs, match n { 0 => shout, _ => shout })
+}
+fn given(xs: [i64], f: fn(i64) -> i64) -> [i64] is pure { map(xs, f) }
+fn builtin(xs: [str]) is pure { let _ = map(xs, println) }
+
+// `quiet_twice` only takes functions that are pure, and the array has another.
+fn quiet_twice(f: fn(i64) -> i64 is pure) -> i64 is pure { f(f(1)) }
+fn handed_over() -> [i64] is pure { map([shout], quiet_twice) }
+
+fn main() is io { }
