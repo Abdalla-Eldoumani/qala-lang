@@ -7,8 +7,7 @@ released version. Older versions are not maintained.
 
 | Version | Supported |
 |---------|-----------|
-| 2.x     | yes       |
-| 1.x     | no        |
+| 0.1.x   | yes       |
 
 ## Reporting a vulnerability
 
@@ -29,9 +28,11 @@ reporter unless you ask to remain anonymous.
 ## Scope
 
 Qala compiles and runs untrusted Qala source. The bytecode VM is a sandboxed
-interpreter with bounded stack, heap, and call depth, and its file built-ins are
-mocked rather than touching the real filesystem. The web playground runs the
-compiler as a WebAssembly module in the browser.
+interpreter with bounded stack, heap, and call depth. In the web playground it's
+a WebAssembly module and a program can't reach any file. From the command line
+`qala run` lets a program read any file you can read, with `open`, so treat a
+Qala program from somebody else like any other program. There's no built-in that
+writes a file, starts a process or uses the network.
 
 Reports that are in scope include a way for a Qala program to escape the VM
 sandbox, a crash or panic in the compiler or VM reachable from Qala source, and
