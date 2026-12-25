@@ -1,0 +1,10 @@
+Sara is 41, and 42 next year
+1 2 Point { 1, 2 }
+true false
+true false false
+true true true true
+true false true
+(1, a) 1 a
+[3, 1, 2, 9] 4 9 Option::Some(9) Option::Some(0)
+[i64] User f64 Option::Some
+[3, 1, 2, 4]
