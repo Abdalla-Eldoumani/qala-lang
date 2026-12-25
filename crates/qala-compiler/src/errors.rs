@@ -1,22 +1,13 @@
 //! the compiler's error type. one enum, [`QalaError`], returned everywhere as
-//! `Result<T, QalaError>`. every variant carries a [`Span`] so a diagnostic can
-//! point at the exact source text; rich rendering (the source line plus an
-//! underline) is built in a later phase on top of that span.
-//!
-//! the lexer's and the parser's variants exist now. type-checker and runtime
-//! variants follow the same `{ span, message }` shape and are sketched in
-//! comments below so later phases extend this enum rather than restructure it.
+//! `Result<T, QalaError>`. every variant carries a [`Span`], and
+//! `diagnostics.rs` turns that into the source line with an underline.
 
 use crate::ast::BinOp;
+use crate::effects::EffectSet;
 use crate::span::Span;
 use crate::token::TokenKind;
 
-/// every way the compiler can reject a program, with the source span of the
-/// fault. `PartialEq` so tests can compare errors directly; no `Eq` and no
-/// `serde` derives, because the parse variants carry [`TokenKind`], which holds
-/// an `f64` and is therefore neither `Eq` nor (currently) `serde`-derivable.
-/// the diagnostics layer builds its own structured editor form from
-/// `span()` and `message()` rather than serializing this enum directly.
+/// every way a program can be wrong, and where.
 #[derive(Debug, Clone, PartialEq)]
 pub enum QalaError {
     // ---- lex ----
@@ -160,48 +151,56 @@ pub enum QalaError {
         mismatched: Vec<(String, String, String)>,
     },
 
-    /// a function with one effect set is calling a function with effects it has
-    /// not declared. span = the call site. `caller_effect` / `callee_effect`
-    /// are the lowercase effect words (`pure`, `io`, `alloc`, `panic`, or a
-    /// comma-joined combo like `io, alloc`) produced by
-    /// `EffectSet::display()`. the message reads "{caller_effect} function
-    /// `{caller}` calls {callee_effect} function `{callee}`".
+    /// a function calls something that does more than the function says it
+    /// does. span = the call, or the callback for a call that happens inside
+    /// `map`, `filter` or `reduce`.
     EffectViolation {
         span: Span,
         caller: String,
-        caller_effect: String,
+        caller_effect: EffectSet,
         callee: String,
-        callee_effect: String,
+        callee_effect: EffectSet,
+        /// how the effect gets there when it isn't the callee's own doing:
+        /// `helper`, `log`, `println`.
+        chain: Vec<String>,
+    },
+
+    /// a call to a function value whose type doesn't say what it can do, from a
+    /// function that says what it does. span = the call.
+    UnknownEffect {
+        span: Span,
+        caller: String,
+        caller_effect: EffectSet,
+        callee: String,
+        callee_type: String,
+    },
+
+    /// a function value that does more than the place it goes to allows, like
+    /// a printing function passed as a `fn(i64) -> i64 is pure`. `does` is
+    /// `None` when its own type doesn't say. span = the value.
+    EffectMismatch {
+        span: Span,
+        name: String,
+        does: Option<EffectSet>,
+        place: String,
+        /// see [`Flow::is_argument`](crate::effects::Flow::is_argument).
+        is_argument: bool,
+        allowed: EffectSet,
+        chain: Vec<String>,
     },
 
     /// the `?` operator was used somewhere it cannot be: outside a
     /// `Result`/`Option`-returning function, or on a value whose type is not
     /// `Result<_, _>` / `Option<_>`, or where the operand's error type does
     /// not match the enclosing function's error type. span = the `?` token.
-    /// the type checker constructs the specific human wording so this variant
-    /// stores the message structurally, mirroring the existing `Parse`
-    /// fallback.
     RedundantQuestionOperator { span: Span, message: String },
 
-    /// a type-level fault that does not fit any structured variant above: a
-    /// literal pattern matched against an enum value, a variant name that is
-    /// not a member of the enum, a `?` operand whose type is not `Result` /
-    /// `Option`, and so on. span = wherever the fault was detected;
-    /// `message` is the human description. mirrors the existing `Parse`
-    /// fallback so later passes can extend the type-error vocabulary without
-    /// reshaping the enum.
+    /// anything else the checker or the code generator can't accept.
     Type { span: Span, message: String },
 
     // ---- codegen / comptime ----
-    /// an arithmetic operation that would overflow `i64` if computed at
-    /// compile time. emitted by codegen's inline constant folder before the
-    /// operation is materialised in bytecode. span = the outer binary
-    /// operator's full span (the `Binary { span, .. }` node, not the
-    /// operator-token span). `op` is the offending operator; `lhs` and `rhs`
-    /// are the literal operands at fold time, used to render a precise
-    /// message like `integer overflow: 9223372036854775807 * 2 does not fit
-    /// in i64`. comparison and logical [`BinOp`] variants (`Eq`, `Lt`, `&&`,
-    /// and the rest) never reach this variant -- those folds cannot overflow.
+    /// an operation on two constants that doesn't fit in an `i64`. span = both
+    /// of them.
     IntegerOverflow {
         span: Span,
         op: BinOp,
@@ -209,48 +208,26 @@ pub enum QalaError {
         rhs: i64,
     },
 
-    /// the comptime interpreter exhausted its 100000-instruction budget.
-    /// emitted at the originating `comptime { ... }` block, not at the
-    /// runaway instruction inside it -- the reader's attention belongs at
-    /// the block declaration so they can shrink the work. the budget is a
-    /// hard limit; raising it is a v2 concern.
+    /// a `comptime` ran for too long. span = the whole `comptime`.
     ComptimeBudgetExceeded { span: Span },
 
-    /// defense-in-depth: the comptime interpreter dispatched a CALL whose
-    /// callee is not pure. the typechecker's effect check should have caught this;
-    /// emitting at codegen prevents the comptime interpreter from running
-    /// an IO/alloc/panic body if the typechecker missed something. span =
-    /// the comptime block's span (NOT the call site, since by codegen time
-    /// the call is buried inside the throwaway chunk); `fn_name` is the
-    /// callee name; `effect` is `EffectSet::display()` of the callee's
-    /// effect (one of `pure`, `io`, `alloc`, `panic`, or a comma-joined
-    /// combo like `io, alloc`).
+    /// a `comptime` expression calls something that isn't pure. it runs while
+    /// the program compiles, when there is nowhere to print to. span = the
+    /// call.
     ComptimeEffectViolation {
         span: Span,
         fn_name: String,
-        effect: String,
+        effect: EffectSet,
     },
 
-    /// the comptime block evaluated successfully but its result is not
-    /// representable in the constant pool: an array, a struct, an
-    /// enum-variant payload, or any heap-allocated compound. span = the
-    /// comptime block; `type_name` is `QalaType::display()` of the result's
-    /// type. v1 keeps the constant pool primitives-and-strings-only;
-    /// relaxing this is a future enhancement.
+    /// a `comptime` with a result that can't be a constant, like an array.
+    /// span = the whole `comptime`.
     ComptimeResultNotConstable { span: Span, type_name: String },
 
     // ---- runtime ----
-    /// a fault the bytecode VM hit while executing a program: division or
-    /// modulo by zero, an array index out of bounds, a call-frame stack
-    /// overflow from deep recursion, a value-stack overflow, or a malformed
-    /// bytecode stream (an undecodable opcode byte, a truncated operand, a
-    /// jump offset out of range). the VM never panics on any of these -- it
-    /// constructs this variant and unwinds. `span` covers the offending
-    /// source line: the VM derives it from `chunk.source_lines[ip]` via
-    /// [`crate::span::LineIndex`] and stores a span covering that line, so the
-    /// diagnostics renderer formats a runtime fault exactly like a type error.
-    /// `message` is the human description. mirrors the `Type` and `Parse`
-    /// fallback variants -- one structured `{ span, message }` shape.
+    /// the program stopped while it was running: division by zero, an index
+    /// past the end, too many calls inside each other. span = the line, which is
+    /// all the bytecode knows.
     Runtime { span: Span, message: String },
 }
 
@@ -281,6 +258,8 @@ impl QalaError {
             | QalaError::NonExhaustiveMatch { span, .. }
             | QalaError::InterfaceNotSatisfied { span, .. }
             | QalaError::EffectViolation { span, .. }
+            | QalaError::UnknownEffect { span, .. }
+            | QalaError::EffectMismatch { span, .. }
             | QalaError::RedundantQuestionOperator { span, .. }
             | QalaError::Type { span, .. }
             | QalaError::IntegerOverflow { span, .. }
@@ -291,11 +270,20 @@ impl QalaError {
         }
     }
 
+    /// whether this is only about what functions do, and the types are fine.
+    pub fn is_about_effects(&self) -> bool {
+        matches!(
+            self,
+            QalaError::EffectViolation { .. }
+                | QalaError::UnknownEffect { .. }
+                | QalaError::EffectMismatch { .. }
+                | QalaError::ComptimeEffectViolation { .. }
+        )
+    }
+
     /// a plain one-line description of the fault.
     ///
-    /// no source snippet, no underline, no color: that formatting is a later
-    /// phase's job and reads the span this carries. these strings contain no
-    /// host paths and no secrets; there are none in scope at this layer.
+    /// no source snippet and no underline: `diagnostics.rs` adds those.
     pub fn message(&self) -> String {
         match self {
             QalaError::UnterminatedString { .. } => "unterminated string literal".to_string(),
@@ -381,12 +369,53 @@ impl QalaError {
                     "{caller_effect} function `{caller}` calls {callee_effect} function `{callee}`"
                 )
             }
+            QalaError::UnknownEffect {
+                caller,
+                caller_effect,
+                callee,
+                ..
+            } => {
+                format!(
+                    "{caller_effect} function `{caller}` calls `{callee}`, and nothing says what `{callee}` can do"
+                )
+            }
+            QalaError::EffectMismatch {
+                name,
+                does,
+                is_argument: true,
+                allowed,
+                ..
+            } => match does {
+                Some(does) => format!(
+                    "`{name}` is called with a function that is {does} here, and it only takes one that is {allowed}"
+                ),
+                None => format!(
+                    "`{name}` only takes a function that is {allowed}, and nothing says what it is called with here"
+                ),
+            },
+            QalaError::EffectMismatch {
+                name,
+                does: Some(does),
+                place,
+                allowed,
+                ..
+            } => {
+                format!("`{name}` is {does}, but {place} can only be {allowed}")
+            }
+            QalaError::EffectMismatch {
+                name,
+                place,
+                allowed,
+                ..
+            } => {
+                format!("nothing says what `{name}` can do, and {place} can only be {allowed}")
+            }
             QalaError::RedundantQuestionOperator { message, .. } => message.clone(),
             QalaError::Type { message, .. } => message.clone(),
             QalaError::IntegerOverflow { op, lhs, rhs, .. } => {
                 format!(
                     "integer overflow: {lhs} {} {rhs} does not fit in i64",
-                    op_symbol(op)
+                    op.symbol()
                 )
             }
             QalaError::ComptimeBudgetExceeded { .. } => {
@@ -500,39 +529,21 @@ pub fn display_kind(kind: &TokenKind) -> &'static str {
 
 /// render an expected-token set for a message: a single item bare, two items
 /// joined with `or`, three or more as a comma list ending in `or`. an empty set
-/// (which should not happen in practice) reads "something else".
+/// (which should not happen in practice) reads "something else". the fifteen
+/// tokens an expression can start with, and the ten of a type, get one word.
 fn expected_list(expected: &[TokenKind]) -> String {
+    if expected.contains(&TokenKind::Match) {
+        return "an expression".to_string();
+    }
+    if expected.contains(&TokenKind::VoidTy) {
+        return "a type".to_string();
+    }
     let names: Vec<&'static str> = expected.iter().map(display_kind).collect();
     match names.as_slice() {
         [] => "something else".to_string(),
         [only] => only.to_string(),
         [a, b] => format!("{a} or {b}"),
         [head @ .., last] => format!("{}, or {}", head.join(", "), last),
-    }
-}
-
-/// the operator symbol for an [`QalaError::IntegerOverflow`] message.
-///
-/// arithmetic ops return their symbol; non-arithmetic [`BinOp`] variants
-/// (`Eq`/`Ne`/`Lt`/`Le`/`Gt`/`Ge`/`And`/`Or`) cannot overflow under constant
-/// folding so the fallback `?` is never reached in practice -- but returning a
-/// fallback rather than panicking keeps the WASM build crash-free per the
-/// project convention. takes `&BinOp` because [`BinOp`] is not `Copy`.
-fn op_symbol(op: &BinOp) -> &'static str {
-    match op {
-        BinOp::Add => "+",
-        BinOp::Sub => "-",
-        BinOp::Mul => "*",
-        BinOp::Div => "/",
-        BinOp::Rem => "%",
-        BinOp::Eq
-        | BinOp::Ne
-        | BinOp::Lt
-        | BinOp::Le
-        | BinOp::Gt
-        | BinOp::Ge
-        | BinOp::And
-        | BinOp::Or => "?",
     }
 }
 
@@ -691,9 +702,10 @@ mod tests {
                 QalaError::EffectViolation {
                     span: sample(8),
                     caller: "compute".to_string(),
-                    caller_effect: "pure".to_string(),
+                    caller_effect: EffectSet::pure(),
                     callee: "println".to_string(),
-                    callee_effect: "io".to_string(),
+                    callee_effect: EffectSet::io(),
+                    chain: Vec::new(),
                 },
                 sample(8),
             ),
@@ -825,9 +837,10 @@ mod tests {
             QalaError::EffectViolation {
                 span: sample(0),
                 caller: "compute".to_string(),
-                caller_effect: "pure".to_string(),
+                caller_effect: EffectSet::pure(),
                 callee: "println".to_string(),
-                callee_effect: "io".to_string(),
+                callee_effect: EffectSet::io(),
+                chain: Vec::new(),
             },
             QalaError::RedundantQuestionOperator {
                 span: sample(0),
@@ -847,7 +860,7 @@ mod tests {
             QalaError::ComptimeEffectViolation {
                 span: sample(0),
                 fn_name: "println".to_string(),
-                effect: "io".to_string(),
+                effect: EffectSet::io(),
             },
             QalaError::ComptimeResultNotConstable {
                 span: sample(0),
@@ -876,13 +889,14 @@ mod tests {
     }
 
     #[test]
-    fn effect_violation_message_uses_locked_template() {
+    fn effect_violation_message_names_both_functions() {
         let e = QalaError::EffectViolation {
             span: sample(0),
             caller: "compute".to_string(),
-            caller_effect: "pure".to_string(),
+            caller_effect: EffectSet::pure(),
             callee: "println".to_string(),
-            callee_effect: "io".to_string(),
+            callee_effect: EffectSet::io(),
+            chain: Vec::new(),
         };
         let m = e.message();
         // exact substring required by the diagnostics renderer's wording-drift test.
@@ -903,7 +917,6 @@ mod tests {
             m.contains("A -> B -> A"),
             "missing arrow-joined path: {m:?}"
         );
-        // the literal "recursive struct" prefix is the locked wording.
         assert!(m.starts_with("recursive struct: "), "missing prefix: {m:?}");
     }
 
@@ -1055,7 +1068,7 @@ mod tests {
                 QalaError::ComptimeEffectViolation {
                     span: sample(3),
                     fn_name: "println".to_string(),
-                    effect: "io".to_string(),
+                    effect: EffectSet::io(),
                 },
                 sample(3),
             ),
@@ -1073,7 +1086,7 @@ mod tests {
     }
 
     #[test]
-    fn integer_overflow_message_renders_mul_with_locked_wording() {
+    fn integer_overflow_message_renders_mul() {
         let e = QalaError::IntegerOverflow {
             span: sample(0),
             op: BinOp::Mul,
@@ -1087,7 +1100,7 @@ mod tests {
     }
 
     #[test]
-    fn integer_overflow_message_renders_add_with_locked_wording() {
+    fn integer_overflow_message_renders_add() {
         let e = QalaError::IntegerOverflow {
             span: sample(0),
             op: BinOp::Add,
@@ -1101,7 +1114,7 @@ mod tests {
     }
 
     #[test]
-    fn integer_overflow_message_renders_sub_with_locked_wording() {
+    fn integer_overflow_message_renders_sub() {
         let e = QalaError::IntegerOverflow {
             span: sample(0),
             op: BinOp::Sub,
@@ -1115,7 +1128,7 @@ mod tests {
     }
 
     #[test]
-    fn comptime_budget_exceeded_message_uses_locked_wording() {
+    fn comptime_budget_exceeded_message() {
         let e = QalaError::ComptimeBudgetExceeded { span: sample(0) };
         assert_eq!(
             e.message(),
@@ -1128,7 +1141,7 @@ mod tests {
         let e = QalaError::ComptimeEffectViolation {
             span: sample(0),
             fn_name: "println".to_string(),
-            effect: "io".to_string(),
+            effect: EffectSet::io(),
         };
         // backticks around the function name, none around the effect word.
         assert_eq!(e.message(), "comptime block calls io function `println`");
@@ -1144,17 +1157,5 @@ mod tests {
             e.message(),
             "comptime result of type `[i64; 3]` is not representable as a constant (only primitives and strings)"
         );
-    }
-
-    #[test]
-    fn op_symbol_maps_arithmetic_binops_and_falls_back_for_others() {
-        assert_eq!(op_symbol(&BinOp::Add), "+");
-        assert_eq!(op_symbol(&BinOp::Sub), "-");
-        assert_eq!(op_symbol(&BinOp::Mul), "*");
-        assert_eq!(op_symbol(&BinOp::Div), "/");
-        assert_eq!(op_symbol(&BinOp::Rem), "%");
-        // every non-arithmetic op shares the `?` fallback; one is enough to lock
-        // the contract.
-        assert_eq!(op_symbol(&BinOp::Eq), "?");
     }
 }
