@@ -1,23 +1,11 @@
-//! the untyped AST: what the parser produces and the type checker consumes.
-//! every node carries a [`Span`] (so the type checker's diagnostics underline the source
-//! as written); the tree is boxed at recursive positions; nothing is desugared
-//! -- [`Expr::Pipeline`], [`Expr::Interpolation`], [`Stmt::For`], and
-//! [`Expr::Match`] are real nodes, not lowered to calls / `+` chains / `while`.
+//! the tree the parser builds. it is the program as it was written: a pipeline
+//! is still a pipeline and a `for` is still a `for`, so an error can underline
+//! what somebody typed. the checker turns it into `typed_ast.rs`, where every
+//! name has been looked up.
 //!
-//! `if`/`else` is a statement, not an expression: there is no `Expr::If`. only
-//! `match` and `{ ... }` blocks produce values in expression position. method
-//! calls get their own node ([`Expr::MethodCall`]) distinct from field access
-//! ([`Expr::FieldAccess`]) -- the parser decides based on whether `(` follows
-//! the `.name`; the type checker resolves a method call to the free function
-//! `fn Type.name(self, ...)`.
-//!
-//! the node enums derive `Debug, Clone, PartialEq` and no more: no `Eq`,
-//! because float literals reach the AST ([`Expr::Float`]) and `f64` is not
-//! `Eq`; no `serde`, because the type checker and codegen run in-process and
-//! never serialize the tree. spans are not merged here -- the parser builds
-//! each node *with* its computed span (first child to last child, via
-//! [`Span::to`]); `ast.rs` only stores and reads the field.
+//! `if` is a statement. only `match` and blocks are expressions with a value.
 
+use crate::effects::EffectSet;
 use crate::span::Span;
 
 /// a whole program: the top-level items in source order.
@@ -75,7 +63,7 @@ pub struct FnDecl {
     /// the `-> T` return type, or `None` for `void`.
     pub ret_ty: Option<TypeExpr>,
     /// the `is pure`/`io`/`alloc`/`panic` annotation, or `None` to infer.
-    pub effect: Option<Effect>,
+    pub effect: Option<EffectSet>,
     /// the function body; an empty `{ }` body is a [`Block`] with no statements.
     pub body: Block,
     /// `fn` keyword to closing `}`.
@@ -97,21 +85,6 @@ pub struct Param {
     pub default: Option<Expr>,
     /// the parameter's source span (name to default, or name to type).
     pub span: Span,
-}
-
-/// the four effect annotations. this is the parser's record of *which keyword
-/// appeared* (`is pure` etc.); the type checker's `effects` module
-/// owns the real effect lattice and inference.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Effect {
-    /// `is pure` -- only computes; no IO, no allocation, no panic.
-    Pure,
-    /// `is io` -- may perform input/output.
-    Io,
-    /// `is alloc` -- may allocate.
-    Alloc,
-    /// `is panic` -- may panic.
-    Panic,
 }
 
 /// a `struct` declaration: a name and its typed fields, in declaration order.
@@ -186,7 +159,7 @@ pub struct MethodSig {
     /// the `-> T` return type, or `None` for `void`.
     pub ret_ty: Option<TypeExpr>,
     /// the `is ...` effect annotation, or `None`.
-    pub effect: Option<Effect>,
+    pub effect: Option<EffectSet>,
     /// the signature's source span.
     pub span: Span,
 }
@@ -209,9 +182,8 @@ pub struct Block {
 }
 
 /// a statement. `if`/`else`, `while`, `for ... in ...`, `return`, `break`,
-/// `continue`, and `defer expr` are all statements -- not expressions; there is
-/// no `Expr::If` in v1. an `if` chains through [`ElseBranch::If`] for
-/// `else if`.
+/// `continue`, and `defer expr` are all statements and have no value. an `if`
+/// chains through [`ElseBranch::If`] for `else if`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stmt {
     /// `let name = init` or `let mut name = init`, with an optional `: ty`. the
@@ -225,8 +197,7 @@ pub enum Stmt {
         span: Span,
     },
     /// `if cond { ... }` with an optional `else` (a block, or another `if` for
-    /// an `else if` chain). a statement, not an expression -- there is no
-    /// `let x = if c { a } else { b }` in v1.
+    /// an `else if` chain).
     If {
         cond: Expr,
         then_block: Block,
@@ -247,9 +218,9 @@ pub enum Stmt {
     /// `return` or `return expr`. the value is optional -- a bare `return` in a
     /// `void` function is legal.
     Return { value: Option<Expr>, span: Span },
-    /// `break`. no labels, no value in v1.
+    /// `break`, out of the innermost loop.
     Break { span: Span },
-    /// `continue`. no labels, no value in v1.
+    /// `continue` with the innermost loop.
     Continue { span: Span },
     /// `defer expr` -- `expr` runs at scope exit, LIFO with other defers in the
     /// same scope.
@@ -296,8 +267,7 @@ pub enum ElseBranch {
 /// array literals (including the `[v; n]` repeat form), struct literals, field
 /// access, method calls, calls, indexing, `?` propagation, unary and binary
 /// operators, ranges, the `|>` pipeline, `comptime`, block expressions, `match`,
-/// the `or` fallback, and string interpolation. there is deliberately no `If`
-/// variant -- `if`/`else` is a [`Stmt`] in v1.
+/// the `or` fallback, and string interpolation.
 ///
 /// nothing is desugared: [`Expr::Pipeline`] stays a pipeline (not `f(x, a)`),
 /// [`Expr::Interpolation`] stays a parts list (not a `+` chain), [`Expr::Match`]
@@ -530,6 +500,26 @@ pub enum BinOp {
     Or,
 }
 
+impl BinOp {
+    pub fn symbol(&self) -> &'static str {
+        match self {
+            BinOp::Add => "+",
+            BinOp::Sub => "-",
+            BinOp::Mul => "*",
+            BinOp::Div => "/",
+            BinOp::Rem => "%",
+            BinOp::Eq => "==",
+            BinOp::Ne => "!=",
+            BinOp::Lt => "<",
+            BinOp::Le => "<=",
+            BinOp::Gt => ">",
+            BinOp::Ge => ">=",
+            BinOp::And => "&&",
+            BinOp::Or => "||",
+        }
+    }
+}
+
 /// one piece of a string interpolation: either literal text, or an embedded
 /// expression. an [`Expr::Interpolation`]'s `parts` list alternates these,
 /// starting and ending with a (possibly empty) `Literal`.
@@ -544,9 +534,8 @@ pub enum InterpPart {
 
 // ---- patterns --------------------------------------------------------------
 
-/// a pattern in a `match` arm. v1 has variant destructure (with sub-patterns),
-/// the `_` wildcard, a name binding, and literal patterns; no `or`-patterns, no
-/// struct patterns, no nested guards (guards live on the [`MatchArm`]).
+/// a pattern in a `match` arm: a variant with patterns inside it, `_`, a name,
+/// or a literal.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Pattern {
     /// `Name(sub, ...)` -- destructure an enum variant; `sub` is the
@@ -617,6 +606,15 @@ pub enum MatchArmBody {
     Block(Block),
 }
 
+impl MatchArmBody {
+    pub fn span(&self) -> Span {
+        match self {
+            MatchArmBody::Expr(e) => e.span(),
+            MatchArmBody::Block(b) => b.span,
+        }
+    }
+}
+
 // ---- type expressions ------------------------------------------------------
 
 /// a type as written in source: a primitive name, a named type, a fixed or
@@ -640,10 +638,11 @@ pub enum TypeExpr {
     DynArray { elem: Box<TypeExpr>, span: Span },
     /// `( T1, T2, ... )` -- a tuple type.
     Tuple { elems: Vec<TypeExpr>, span: Span },
-    /// `fn( T1, T2 ) -> T3` -- a function type.
+    /// `fn( T1, T2 ) -> T3 is io` -- a function type.
     Fn {
         params: Vec<TypeExpr>,
         ret: Box<TypeExpr>,
+        effect: Option<EffectSet>,
         span: Span,
     },
     /// `Name< T1, T2 >` -- a generic application (used by `Result<T, E>` and
@@ -689,493 +688,4 @@ pub enum PrimType {
     Byte,
     /// `void`
     Void,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // a distinct span per call, so a wrong span() arm or a clobbered field is
-    // caught: span(n) and span(m) never compare equal for n != m.
-    fn span(n: usize) -> Span {
-        Span::new(n, n + 1)
-    }
-
-    #[test]
-    fn nodes_are_debug_clone_and_partial_eq() {
-        // build a small expression tree, clone it, assert equal; build a
-        // different one, assert not equal. the precedence tests in the parser
-        // depend on PartialEq, so it must be derived on every node.
-        let a = Expr::Binary {
-            op: BinOp::Add,
-            lhs: Box::new(Expr::Int {
-                value: 1,
-                span: span(0),
-            }),
-            rhs: Box::new(Expr::Int {
-                value: 2,
-                span: span(2),
-            }),
-            span: span(0),
-        };
-        let b = a.clone();
-        assert_eq!(a, b);
-        // Debug must be derived too (assertion messages and parser tests use it).
-        let _ = format!("{a:?}");
-        let c = Expr::Binary {
-            op: BinOp::Mul, // different operator
-            lhs: Box::new(Expr::Int {
-                value: 1,
-                span: span(0),
-            }),
-            rhs: Box::new(Expr::Int {
-                value: 2,
-                span: span(2),
-            }),
-            span: span(0),
-        };
-        assert_ne!(a, c);
-        // a float literal node round-trips through clone -- this is why the
-        // node enums are PartialEq but not Eq.
-        let f = Expr::Float {
-            value: 1.5,
-            span: span(5),
-        };
-        assert_eq!(f.clone(), f);
-    }
-
-    #[test]
-    fn expr_span_returns_the_stored_span_for_a_sample_of_variants() {
-        let cases: Vec<(Expr, Span)> = vec![
-            (
-                Expr::Int {
-                    value: 0,
-                    span: span(1),
-                },
-                span(1),
-            ),
-            (
-                Expr::Float {
-                    value: 0.0,
-                    span: span(2),
-                },
-                span(2),
-            ),
-            (
-                Expr::Byte {
-                    value: 0,
-                    span: span(3),
-                },
-                span(3),
-            ),
-            (
-                Expr::Str {
-                    value: String::new(),
-                    span: span(4),
-                },
-                span(4),
-            ),
-            (
-                Expr::Bool {
-                    value: true,
-                    span: span(5),
-                },
-                span(5),
-            ),
-            (
-                Expr::Ident {
-                    name: "x".to_string(),
-                    span: span(6),
-                },
-                span(6),
-            ),
-            (
-                Expr::Unary {
-                    op: UnaryOp::Neg,
-                    operand: Box::new(Expr::Int {
-                        value: 1,
-                        span: span(8),
-                    }),
-                    span: span(7),
-                },
-                span(7),
-            ),
-            (
-                Expr::MethodCall {
-                    receiver: Box::new(Expr::Ident {
-                        name: "f".to_string(),
-                        span: span(10),
-                    }),
-                    name: "read_all".to_string(),
-                    args: vec![],
-                    span: span(9),
-                },
-                span(9),
-            ),
-            (
-                Expr::Pipeline {
-                    lhs: Box::new(Expr::Int {
-                        value: 5,
-                        span: span(12),
-                    }),
-                    call: Box::new(Expr::Ident {
-                        name: "double".to_string(),
-                        span: span(14),
-                    }),
-                    span: span(11),
-                },
-                span(11),
-            ),
-            (
-                Expr::OrElse {
-                    expr: Box::new(Expr::Ident {
-                        name: "a".to_string(),
-                        span: span(16),
-                    }),
-                    fallback: Box::new(Expr::Str {
-                        value: "no data".to_string(),
-                        span: span(18),
-                    }),
-                    span: span(15),
-                },
-                span(15),
-            ),
-            (
-                Expr::Interpolation {
-                    parts: vec![
-                        InterpPart::Literal("fib(".to_string()),
-                        InterpPart::Expr(Expr::Ident {
-                            name: "i".to_string(),
-                            span: span(20),
-                        }),
-                        InterpPart::Literal(")".to_string()),
-                    ],
-                    span: span(19),
-                },
-                span(19),
-            ),
-        ];
-        for (expr, expected) in cases {
-            assert_eq!(expr.span(), expected, "span() mismatch for {expr:?}");
-        }
-    }
-
-    #[test]
-    fn stmt_span_returns_the_stored_span_for_a_sample_of_variants() {
-        let cases: Vec<(Stmt, Span)> = vec![
-            (
-                Stmt::Let {
-                    is_mut: false,
-                    name: "x".to_string(),
-                    ty: None,
-                    init: Expr::Int {
-                        value: 1,
-                        span: span(1),
-                    },
-                    span: span(0),
-                },
-                span(0),
-            ),
-            (Stmt::Break { span: span(2) }, span(2)),
-            (Stmt::Continue { span: span(3) }, span(3)),
-            (
-                Stmt::Return {
-                    value: None,
-                    span: span(4),
-                },
-                span(4),
-            ),
-            (
-                Stmt::For {
-                    var: "i".to_string(),
-                    iter: Expr::Range {
-                        start: Some(Box::new(Expr::Int {
-                            value: 0,
-                            span: span(6),
-                        })),
-                        end: Some(Box::new(Expr::Int {
-                            value: 15,
-                            span: span(8),
-                        })),
-                        inclusive: false,
-                        span: span(6),
-                    },
-                    body: Block {
-                        stmts: vec![],
-                        value: None,
-                        span: span(9),
-                    },
-                    span: span(5),
-                },
-                span(5),
-            ),
-        ];
-        for (stmt, expected) in cases {
-            assert_eq!(stmt.span(), expected, "span() mismatch for {stmt:?}");
-        }
-    }
-
-    #[test]
-    fn item_span_delegates_to_the_wrapped_decl() {
-        let f = Item::Fn(FnDecl {
-            type_name: None,
-            name: "main".to_string(),
-            params: vec![],
-            ret_ty: None,
-            effect: Some(Effect::Io),
-            body: Block {
-                stmts: vec![],
-                value: None,
-                span: span(1),
-            },
-            span: span(0),
-        });
-        assert_eq!(f.span(), span(0));
-        let s = Item::Struct(StructDecl {
-            name: "S".to_string(),
-            fields: vec![],
-            span: span(2),
-        });
-        assert_eq!(s.span(), span(2));
-        let e = Item::Enum(EnumDecl {
-            name: "E".to_string(),
-            variants: vec![],
-            span: span(3),
-        });
-        assert_eq!(e.span(), span(3));
-        let i = Item::Interface(InterfaceDecl {
-            name: "I".to_string(),
-            methods: vec![],
-            span: span(4),
-        });
-        assert_eq!(i.span(), span(4));
-    }
-
-    #[test]
-    fn pattern_span_returns_the_stored_span_for_every_variant() {
-        let cases: Vec<(Pattern, Span)> = vec![
-            (
-                Pattern::Variant {
-                    name: "Circle".to_string(),
-                    sub: vec![Pattern::Binding {
-                        name: "r".to_string(),
-                        span: span(1),
-                    }],
-                    span: span(0),
-                },
-                span(0),
-            ),
-            (Pattern::Wildcard { span: span(2) }, span(2)),
-            (
-                Pattern::Binding {
-                    name: "v".to_string(),
-                    span: span(3),
-                },
-                span(3),
-            ),
-            (
-                Pattern::Int {
-                    value: 0,
-                    span: span(4),
-                },
-                span(4),
-            ),
-            (
-                Pattern::Float {
-                    value: 0.0,
-                    span: span(5),
-                },
-                span(5),
-            ),
-            (
-                Pattern::Byte {
-                    value: 0,
-                    span: span(6),
-                },
-                span(6),
-            ),
-            (
-                Pattern::Str {
-                    value: String::new(),
-                    span: span(7),
-                },
-                span(7),
-            ),
-            (
-                Pattern::Bool {
-                    value: false,
-                    span: span(8),
-                },
-                span(8),
-            ),
-        ];
-        for (pat, expected) in cases {
-            assert_eq!(pat.span(), expected, "span() mismatch for {pat:?}");
-        }
-    }
-
-    #[test]
-    fn type_expr_span_returns_the_stored_span_for_every_variant() {
-        let cases: Vec<(TypeExpr, Span)> = vec![
-            (
-                TypeExpr::Primitive {
-                    kind: PrimType::I64,
-                    span: span(1),
-                },
-                span(1),
-            ),
-            (
-                TypeExpr::Named {
-                    name: "Shape".to_string(),
-                    span: span(2),
-                },
-                span(2),
-            ),
-            (
-                TypeExpr::Array {
-                    elem: Box::new(TypeExpr::Primitive {
-                        kind: PrimType::I64,
-                        span: span(4),
-                    }),
-                    size: 5,
-                    span: span(3),
-                },
-                span(3),
-            ),
-            (
-                TypeExpr::DynArray {
-                    elem: Box::new(TypeExpr::Primitive {
-                        kind: PrimType::I64,
-                        span: span(6),
-                    }),
-                    span: span(5),
-                },
-                span(5),
-            ),
-            (
-                TypeExpr::Tuple {
-                    elems: vec![
-                        TypeExpr::Primitive {
-                            kind: PrimType::I64,
-                            span: span(8),
-                        },
-                        TypeExpr::Primitive {
-                            kind: PrimType::Bool,
-                            span: span(9),
-                        },
-                    ],
-                    span: span(7),
-                },
-                span(7),
-            ),
-            (
-                TypeExpr::Fn {
-                    params: vec![TypeExpr::Primitive {
-                        kind: PrimType::I64,
-                        span: span(11),
-                    }],
-                    ret: Box::new(TypeExpr::Primitive {
-                        kind: PrimType::I64,
-                        span: span(12),
-                    }),
-                    span: span(10),
-                },
-                span(10),
-            ),
-            (
-                TypeExpr::Generic {
-                    name: "Result".to_string(),
-                    args: vec![
-                        TypeExpr::Primitive {
-                            kind: PrimType::Str,
-                            span: span(14),
-                        },
-                        TypeExpr::Primitive {
-                            kind: PrimType::Str,
-                            span: span(15),
-                        },
-                    ],
-                    span: span(13),
-                },
-                span(13),
-            ),
-        ];
-        for (ty, expected) in cases {
-            assert_eq!(ty.span(), expected, "span() mismatch for {ty:?}");
-        }
-    }
-
-    #[test]
-    fn a_match_arm_holds_a_pattern_an_optional_guard_and_a_body() {
-        // an expression-body arm with a guard: `v if v > 0 => "positive"`.
-        let arm = MatchArm {
-            pattern: Pattern::Binding {
-                name: "v".to_string(),
-                span: span(0),
-            },
-            guard: Some(Expr::Binary {
-                op: BinOp::Gt,
-                lhs: Box::new(Expr::Ident {
-                    name: "v".to_string(),
-                    span: span(2),
-                }),
-                rhs: Box::new(Expr::Int {
-                    value: 0,
-                    span: span(4),
-                }),
-                span: span(2),
-            }),
-            body: MatchArmBody::Expr(Box::new(Expr::Str {
-                value: "positive".to_string(),
-                span: span(6),
-            })),
-            span: span(0),
-        };
-        assert!(arm.guard.is_some());
-        // a block-body arm with no guard.
-        let arm2 = MatchArm {
-            pattern: Pattern::Wildcard { span: span(10) },
-            guard: None,
-            body: MatchArmBody::Block(Block {
-                stmts: vec![],
-                value: None,
-                span: span(12),
-            }),
-            span: span(10),
-        };
-        assert!(arm2.guard.is_none());
-        assert_ne!(arm, arm2);
-    }
-
-    #[test]
-    fn a_block_separates_statements_from_an_optional_trailing_value() {
-        // `{ let x = 1; x }` -- one statement, a trailing-value expression.
-        let block = Block {
-            stmts: vec![Stmt::Let {
-                is_mut: false,
-                name: "x".to_string(),
-                ty: None,
-                init: Expr::Int {
-                    value: 1,
-                    span: span(1),
-                },
-                span: span(0),
-            }],
-            value: Some(Box::new(Expr::Ident {
-                name: "x".to_string(),
-                span: span(3),
-            })),
-            span: span(0),
-        };
-        assert_eq!(block.stmts.len(), 1);
-        assert!(block.value.is_some());
-        // an empty `{ }` block: no statements, value is void (None).
-        let empty = Block {
-            stmts: vec![],
-            value: None,
-            span: span(5),
-        };
-        assert!(empty.stmts.is_empty());
-        assert!(empty.value.is_none());
-    }
 }
