@@ -1,0 +1,16 @@
+fn add(a: i64, b: i64) -> i64 is pure { a + b }
+fn double(x: i64) -> i64 is pure { x * 2 }
+fn is_even(x: i64) -> bool is pure { x % 2 == 0 }
+fn half(x: f64) -> f64 is pure { x / 2.0 }
+
+fn main() {
+    // `x |> f(a)` is `f(x, a)`.
+    println("{5 |> add(3)}")
+    println("{5 |> double |> add(1) |> double}")
+    for n in [1, 2, 3, 4] |> filter(is_even) { println("{n}") }
+    println("{[1, 2, 3, 4] |> map(double) |> reduce(0, add)}")
+    for y in [1.0, 3.0] |> map(half) { println("{y * 2.0}") }
+    1..=5 |> filter(is_even) |> len |> double |> show
+}
+
+fn show(n: i64) { println("{n}") }
