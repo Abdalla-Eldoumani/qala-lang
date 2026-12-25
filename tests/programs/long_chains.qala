@@ -1,0 +1,28 @@
+// `is_quiet` looks harmless, and so does everything it calls, for sixteen
+// functions. the last one prints.
+fn is_quiet() -> i64 is pure { a() }
+fn a() -> i64 { b() }
+fn b() -> i64 { c() }
+fn c() -> i64 { d() }
+fn d() -> i64 { e() }
+fn e() -> i64 { f() }
+fn f() -> i64 { g() }
+fn g() -> i64 { h() }
+fn h() -> i64 { i() }
+fn i() -> i64 { j() }
+fn j() -> i64 { k() }
+fn k() -> i64 { l() }
+fn l() -> i64 { m() }
+fn m() -> i64 { n() }
+fn n() -> i64 { o() }
+fn o() -> i64 {
+    println("here")
+    1
+}
+
+// and two that call each other.
+fn ping(n: i64) -> i64 { if n == 0 { return 0 } pong(n - 1) }
+fn pong(n: i64) -> i64 { println("{n}") ping(n) }
+fn game() -> i64 is pure { ping(3) }
+
+fn main() is io { }
