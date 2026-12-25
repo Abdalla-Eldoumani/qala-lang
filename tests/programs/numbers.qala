@@ -1,0 +1,19 @@
+// whole numbers, the way they behave at the edges.
+fn show(a: i64, b: i64) {
+    println("{a} {b}: {a / b} {a % b} {a < b} {a == b}")
+}
+
+fn main() {
+    show(7, 2)
+    show(-7, 2)
+    show(7, -2)
+    show(-7, -2)
+    let most = 9223372036854775807
+    let least = -most - 1
+    println("{most} {least} {least + most} {least / 2} {-(least + 1)}")
+    // these need more than the 48 bits a value has room for.
+    let big = 140737488355327
+    println("{big} {big + 1} {-big - 1} {-big - 2} {(big + 1) / 2 == 70368744177664}")
+    println("{2 + 3 * 4 - 5 / 2 % 2} {(2 + 3) * 4} {-3 * -3} {1 - -1}")
+    println("{big + 1 == big + 1} {most * 1 > big}")
+}
