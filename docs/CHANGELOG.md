@@ -5,7 +5,7 @@ All notable changes to Qala are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.2] - Unreleased
+## [0.2.0] - 2026-12-27
 
 ### Fixed
 
@@ -147,4 +147,5 @@ playground.
   value-stack view, step-through execution, an interactive REPL, and a set of
   bundled example programs.
 
+[0.2.0]: https://github.com/Abdalla-Eldoumani/qala-lang/releases/tag/v0.2.0
 [0.1.0]: https://github.com/Abdalla-Eldoumani/qala-lang/releases/tag/v0.1.0
