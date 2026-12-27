@@ -90,14 +90,13 @@ place a function value can go.
 ## install
 
 ```bash
-cargo install --git https://github.com/Abdalla-Eldoumani/qala-lang qala-cli
+cargo install qala-cli
 qala --help
 ```
 
-That builds this version. crates.io and the
-[releases page](https://github.com/Abdalla-Eldoumani/qala-lang/releases/latest)
-have 0.1.1, which is older and misses holes in the purity check that are closed
-here. The release has a ready-made `qala` for Linux, macOS and Windows.
+That builds it with your own Rust, 1.95 or newer. If you don't have Rust, take
+the ready-made `qala` for Linux, macOS or Windows from the
+[releases page](https://github.com/Abdalla-Eldoumani/qala-lang/releases/latest).
 
 `qala` is a command-line tool, not a desktop application. Run it from a
 terminal:
